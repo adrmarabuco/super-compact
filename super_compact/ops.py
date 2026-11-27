@@ -155,8 +155,10 @@ def build(t, cfg, want_state=False, timeout=None, out=None):
         return None
     rate = secs_per_char(t["id"])
     sizes = [len(graph.fmt_turns(p)) + 8000 for p in parts]  # + prompt and graph overhead
-    say(f"super-compact: {sum(len(p) for p in parts)} turns to record, {len(parts)} builder call(s), "
-        f"about {fmt_secs(rate * sum(sizes))}", out)
+    w = builder.writer(cfg)
+    quota = f" ({w['quota']} quota)" if w["quota"] else ""
+    say(f"super-compact: {sum(len(p) for p in parts)} turns to record, {len(parts)} call(s) to "
+        f"{w['label']}{quota}, about {fmt_secs(rate * sum(sizes))}", out)
     started = time.time()
     try:
         for i, part in enumerate(parts):
@@ -167,7 +169,7 @@ def build(t, cfg, want_state=False, timeout=None, out=None):
             seq = t["seq"] + 1
             eta = rate * sum(sizes[i:])
             set_progress(t["id"], step=i + 1, steps=len(parts), turns=rng, started=store.now(),
-                         eta_secs=round(eta))
+                         eta_secs=round(eta), writer=builder.writer(cfg)["label"])
             say(f"[{i + 1}/{len(parts)}] {rng} ({len(prompt) // 1000}k chars)…", out)
             t0 = time.time()
             raw, warnings = builder.call_delta(t["id"], prompt, f"delta-{seq:04d}", cfg, timeout)
@@ -233,6 +235,7 @@ def checkpoint(cwd, session_id=None, transcript=None, force=False, background=Fa
         spawn_background(argv)
         return "save started in background"
     t = resolve(cwd, session_id, transcript, agent=agent)
+    cfg = builder.for_agent(cfg, agent, lambda m: say(m, out))
     if auto:
         force, cfg = False, dict(cfg, save_min_chars=cfg["auto_save_chars"])
     try:
@@ -341,6 +344,7 @@ def handoff(cwd, session_id=None, transcript=None, timeout=None, out=None, *, ag
     if agent == codex.AGENT:
         session_id = session_id or os.environ.get("CODEX_THREAD_ID")
     t = resolve(cwd, session_id, transcript, agent=agent)
+    cfg = builder.for_agent(cfg, agent, lambda m: say(m, out))
     tid = t["id"]
     degraded = None
     state = None
@@ -353,7 +357,7 @@ def handoff(cwd, session_id=None, transcript=None, timeout=None, out=None, *, ag
                 if unbuilt(t):
                     state = build(t, cfg, want_state=True, timeout=timeout, out=out)
                 elif ts:
-                    say("super-compact: graph is up to date; writing the state block (1 builder call)…", out)
+                    say(f"super-compact: graph is up to date; writing the state block (1 call to {builder.writer(cfg)['label']})…", out)
                     nodes = graph.apply_deltas(events(tid))
                     seg = graph.fmt_turns(tail_turns(ts, cfg["tail_chars"]))
                     state = builder.call_json(tid, builder.state_prompt(t, nodes, seg), f"state-{t['seq']:04d}-{store.now().replace(':', '')}", cfg, timeout)
@@ -489,7 +493,8 @@ def progress_line(tid):
     except (KeyError, ValueError):
         elapsed = 0
     left = max(0, pr.get("eta_secs", 0) - elapsed)
-    return f"step {pr['step']}/{pr['steps']} ({pr['turns']}), about {fmt_secs(left)} left"
+    who = f", written by {pr['writer']}" if pr.get("writer") else ""
+    return f"step {pr['step']}/{pr['steps']} ({pr['turns']}), about {fmt_secs(left)} left{who}"
 
 
 def status(cwd, thread=None):
@@ -512,6 +517,8 @@ def status(cwd, thread=None):
     lines.append(f"deltas    {t['seq']} (last {events(tid)[-1]['ts'] if t['seq'] else '-'})")
     lines.append(f"nodes     {len(nodes)} " + " ".join(f"{k}={v}" for k, v in sorted(by.items())))
     lines.append(f"building  {progress_line(tid)}")
+    cfg = store.config()
+    lines.append("writers   " + " · ".join(f"{a}: {builder.writer(builder.for_agent(cfg, a))['label']}" for a in builder.AGENT_CLI))
     hp = store.read_json(store.path(tid, "handoff.pending"))
     lines.append("handoff   " + (f"pending since {hp['ts']}" + (f" (degraded: {hp['degraded']})" if hp.get("degraded") else "") if hp else "none pending"))
     return "\n".join(lines)

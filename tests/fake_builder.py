@@ -13,6 +13,11 @@ if log:
     with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps({"chars": len(prompt), "head": prompt[:120]}) + "\n")
 
+argv = sys.argv[1:]
+if mode == "refuse-model" and ("--model" in argv or "-m" in argv):
+    sys.stderr.write("Error: model 'gpt-6-luna' is not available for this account\n")
+    sys.exit(1)
+
 if mode == "fail":
     sys.stderr.write("fake builder failure\n")
     sys.exit(1)
@@ -51,4 +56,8 @@ if mode == "claude-json":
     text = json.dumps({"type": "result", "is_error": False, "result": text, "total_cost_usd": 0.01,
                        "usage": {"output_tokens": 10}})
 sys.stdout.reconfigure(encoding="utf-8")
+if "-o" in argv:  # codex exec writes the final message to the -o file
+    with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as f:
+        f.write(text)
+    text = "codex exec event stream (ignored)\n"
 sys.stdout.write(text)

@@ -8,8 +8,17 @@ Deltas come back as JSON lines (one node or status update per line), so a syntax
 not the whole answer: broken lines get a cheap local fix, then one small repair call with only them.
 
 The builder runs with SUPER_COMPACT_BUILDER_RUNNING=1 so the agent hooks it may trigger can no-op.
+
+Who writes: a cheap model of the agent that triggered the save, through that agent's own CLI and
+quota (`claude -p` for Claude Code, `codex exec` for Codex), never the main agent itself. The model
+comes from the config; if the CLI refuses it, the call falls back to the CLI's active model and says
+so. Every progress line, the status and the build log name the writer, so quota use is never silent.
 """
 import json, os, re, shlex, subprocess, time
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
 
 from . import store
 
@@ -20,27 +29,87 @@ class BuilderError(Exception):
     pass
 
 
-def command(cfg):
-    env = os.environ.get("SUPER_COMPACT_BUILDER")
-    cmd = env if env is not None else cfg.get("builder")
-    if cmd:
-        if isinstance(cmd, list):
-            return cmd
-        cmd = cmd.strip()
-        return json.loads(cmd) if cmd.startswith("[") else shlex.split(cmd, posix=os.name != "nt")
-    model = os.environ.get("SUPER_COMPACT_MODEL") or cfg["model"]
-    cmd = ["claude", "-p", "--model", model, "--tools", "", "--strict-mcp-config",
-           "--disable-slash-commands", "--setting-sources", "", "--system-prompt", SYSTEM,
-           "--output-format", "json"]
+AGENT_CLI = {"claude-code": ("claude_model", "claude -p", "Anthropic"),
+             "codex": ("codex_model", "codex exec", "OpenAI")}
+# How the CLIs refuse a model (verified 2026-11-27 with a nonexistent model):
+#   claude -p:   stderr "[claude-code:unrecognized_model] ...", result "There's an issue with the selected
+#                model (<id>). It may not exist or you may not have access to it."
+#   codex exec:  stderr "ERROR: The '<id>' model is not supported when using Codex with a ChatGPT account."
+MODEL_REFUSED = re.compile(
+    r"unrecognized_model|issue with the selected model|"
+    r"model\b.{0,80}\b(not found|not available|unavailable|does not exist|doesn't exist|may not exist|invalid|"
+    r"unknown|not supported|unsupported|no access|not allowed|not enabled)|\b(unknown|invalid|unsupported) model",
+    re.I | re.S)
+
+
+def custom_command():
+    cmd = os.environ.get("SUPER_COMPACT_BUILDER")
+    return cmd if cmd is not None else None
+
+
+def for_agent(cfg, agent, say=None):
+    """The config a save or compact runs with: which agent's CLI writes, and where notices go."""
+    return dict(cfg, writer_agent=agent if agent in AGENT_CLI else "claude-code", say=say)
+
+
+def active_model(agent):
+    """The model the agent's CLI uses when none is passed (best effort, for labels only)."""
+    if agent == "codex":
+        p = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"), "config.toml")
+        try:
+            if tomllib:
+                with open(p, "rb") as f:
+                    return tomllib.load(f).get("model")
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def writer(cfg):
+    """Who writes, as {agent, model, cli, quota, label}; model None means the CLI's active model."""
+    custom = custom_command() or cfg.get("builder")
+    agent = cfg.get("writer_agent") or "claude-code"
+    key, cli, quota = AGENT_CLI[agent]
+    if custom:
+        argv = command(cfg, None, "-")
+        name = " ".join(os.path.basename(x) for x in argv[:2])
+        return {"agent": agent, "model": None, "cli": "custom", "quota": None, "label": f"custom builder ({name})"}
+    if cfg.get("fallback"):
+        active = cfg.get("active_model") or active_model(agent)
+        return {"agent": agent, "model": None, "cli": cli, "quota": quota,
+                "label": f"{active or 'the active model'} via {cli} (fallback: {cfg['fallback']} unavailable)"}
+    model = os.environ.get("SUPER_COMPACT_MODEL") or cfg[key]
+    return {"agent": agent, "model": model, "cli": cli, "quota": quota, "label": f"{model} via {cli}"}
+
+
+def command(cfg, model, last_message=None):
+    """argv for one builder call. `model` None lets the agent's CLI use its active model."""
+    custom = custom_command() or cfg.get("builder")
+    if custom:
+        if isinstance(custom, list):
+            return list(custom)
+        custom = custom.strip()
+        return json.loads(custom) if custom.startswith("[") else shlex.split(custom, posix=os.name != "nt")
+    if (cfg.get("writer_agent") or "claude-code") == "codex":
+        cmd = ["codex", "exec", "-", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check",
+               "--color", "never", "-c", 'model_reasoning_effort="low"', "-o", last_message]
+        return cmd + (["-m", model] if model else [])
+    cmd = ["claude", "-p", "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+           "--setting-sources", "", "--system-prompt", SYSTEM, "--output-format", "json"]
+    if model:
+        cmd += ["--model", model]
     if cfg.get("effort"):
         cmd += ["--effort", cfg["effort"]]
     return cmd
 
 
-def call(tid, prompt, tag, cfg, timeout=None):
-    cmd = command(cfg)
+def run_once(tid, prompt, tag, cfg, model, timeout):
+    """One subprocess run. Returns (rc, result text, error text, log record)."""
+    last = store.path(tid, "raw", f"{tag}.last-message.txt")
+    cmd = command(cfg, model, last)
     clean = os.path.join(store.home(), "builder-cwd")  # no CLAUDE.md, no project hooks
     os.makedirs(clean, exist_ok=True)
+    os.makedirs(os.path.dirname(last), exist_ok=True)
     env = dict(os.environ, SUPER_COMPACT_BUILDER_RUNNING="1")
     t0 = time.time()
     try:
@@ -52,22 +121,48 @@ def call(tid, prompt, tag, cfg, timeout=None):
         raise BuilderError(f"builder could not start ({cmd[0]}): {e}")
     out = p.stdout or ""
     store.write_atomic(store.path(tid, "raw", f"{tag}.txt"), out)
+    w = writer(cfg)
     rec = {"tag": tag, "ts": store.now(), "secs": round(time.time() - t0, 1), "rc": p.returncode,
-           "prompt_chars": len(prompt)}
-    result = out
+           "prompt_chars": len(prompt), "agent": w["agent"], "writer": model or f"active:{cfg.get('active_model') or active_model(w['agent']) or '?'}"}
+    result, rc = out, p.returncode
+    if "-o" in cmd and os.path.exists(last):  # codex exec: the final message is in the -o file
+        with open(last, encoding="utf-8") as f:
+            result = f.read()
     try:
         d = json.loads(out)
         if isinstance(d, dict) and "result" in d:
             result = d.get("result") or ""
             u = d.get("usage") or {}
             rec.update(cost=d.get("total_cost_usd"), out_tokens=u.get("output_tokens"), error=d.get("is_error"))
+            used = list((d.get("modelUsage") or {}).keys())
+            if used:
+                rec["writer"] = used[0] if model else f"active:{used[0]}"
+                if not model:
+                    cfg["active_model"] = used[0]
             if d.get("is_error"):
-                p.returncode = p.returncode or 1
+                rc = rc or 1
     except json.JSONDecodeError:
         pass
     store.append_jsonl(store.path(tid, "build-log.jsonl"), [rec])
-    if p.returncode != 0:
-        raise BuilderError(f"builder failed at {tag} (rc={p.returncode}): {(p.stderr or result)[:500]}")
+    return rc, result, (p.stderr or "") + "\n" + (result if rc else ""), rec
+
+
+def call(tid, prompt, tag, cfg, timeout=None):
+    """Run the writer. If the CLI refuses the configured model, fall back to its active model for the
+    rest of this run (cfg is shared by the run's calls) and say so."""
+    w = writer(cfg)
+    rc, result, err, rec = run_once(tid, prompt, tag, cfg, w["model"], timeout)
+    if rc != 0 and w["model"] and MODEL_REFUSED.search(err):
+        cfg["fallback"] = w["model"]
+        rc, result, err, rec = run_once(tid, prompt, tag + "-fallback", cfg, None, timeout)
+        notice = (f"super-compact: {w['model']} is not available to {w['cli']}; writing with "
+                  f"{writer(cfg)['label'].split(' via ')[0]} instead. Set another with `super-compact config "
+                  f"{AGENT_CLI[w['agent']][0]} <model>`.")
+        store.append_jsonl(store.path(tid, "build-log.jsonl"), [{"tag": tag, "ts": store.now(), "notice": notice}])
+        if cfg.get("say"):
+            cfg["say"](notice)
+    if rc != 0:
+        raise BuilderError(f"builder failed at {tag} (rc={rc}): {err.strip()[:500]}")
     return result
 
 

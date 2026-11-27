@@ -330,7 +330,7 @@ class FlowTest(Base):
         out = io.StringIO()
         ops.checkpoint(self.cwd, "s1", self.tr, out=out)
         text = out.getvalue()
-        self.assertIn("1 builder call(s), about", text)
+        self.assertIn("1 call(s) to custom builder (python", text)
         self.assertIn("[1/1] T0001–T0012", text)
         self.assertIn("[1/1] done in", text)
         self.assertIn("recorded up to T0012", text)
@@ -362,16 +362,21 @@ class FlowTest(Base):
 
     def test_config_command_and_default_model(self):
         from super_compact import builder
-        self.assertEqual(store.DEFAULT_CONFIG["model"], "claude-haiku-5-5")
-        store.set_config("model", "claude-sonnet-5-5")
+        self.assertEqual(store.DEFAULT_CONFIG["claude_model"], "claude-haiku-5-5")
+        self.assertEqual(store.DEFAULT_CONFIG["codex_model"], "gpt-6-luna")
+        store.set_config("model", "claude-sonnet-5-5")  # old name, kept as an alias
         store.set_config("effort", "low")
         os.environ.pop("SUPER_COMPACT_BUILDER")
         try:
-            cmd = builder.command(store.config())
+            cfg = builder.for_agent(store.config(), "claude-code")
+            w = builder.writer(cfg)
+            cmd = builder.command(cfg, w["model"])
         finally:
             os.environ["SUPER_COMPACT_BUILDER"] = FAKE
+        self.assertEqual(w["label"], "claude-sonnet-5-5 via claude -p")
         self.assertEqual(cmd[cmd.index("--model") + 1], "claude-sonnet-5-5")
         self.assertEqual(cmd[-2:], ["--effort", "low"])
+        self.assertNotIn("model", read(os.path.join(store.home(), "config.json")).replace("claude_model", ""))
         self.assertEqual(store.config()["save_min_chars"], 0)  # other keys kept
         with self.assertRaises(SystemExit):
             store.set_config("modle", "x")
@@ -399,11 +404,101 @@ class FlowTest(Base):
     def test_plugin_model_option_and_placeholder(self):
         os.environ["CLAUDE_PLUGIN_OPTION_MODEL"] = "${user_config.model}"  # unsubstituted: ignored
         try:
-            self.assertEqual(store.config()["model"], "claude-haiku-5-5")
+            self.assertEqual(store.config()["claude_model"], "claude-haiku-5-5")
             os.environ["CLAUDE_PLUGIN_OPTION_MODEL"] = "claude-sonnet-5-5"
-            self.assertEqual(store.config()["model"], "claude-sonnet-5-5")
+            self.assertEqual(store.config()["claude_model"], "claude-sonnet-5-5")
+            self.assertEqual(store.config()["codex_model"], "gpt-6-luna")  # the plugin setting is Claude Code's
         finally:
             os.environ.pop("CLAUDE_PLUGIN_OPTION_MODEL", None)
+
+    def fake_cli(self, seen):
+        from super_compact import builder
+        orig = builder.command
+
+        def run(cfg, model, last_message=None):
+            real = orig(dict(cfg, builder=None), model, last_message)
+            seen.append(real)
+            return json.loads(FAKE) + real[1:]  # the agent CLI's real arguments, fake binary
+        return orig, run
+
+    def codex_cfg(self, notices=None):
+        from super_compact import builder
+        codex_home = os.path.join(self.tmp, "codex-home")
+        os.makedirs(codex_home, exist_ok=True)
+        with open(os.path.join(codex_home, "config.toml"), "w", encoding="utf-8") as f:
+            f.write('model = "gpt-6.2-sol"\n')
+        os.environ["CODEX_HOME"] = codex_home
+        return builder.for_agent(store.config(), "codex", notices.append if notices is not None else None)
+
+    def run_writer(self, mode, calls=1):
+        from super_compact import builder
+        self.session(1)
+        ops.checkpoint(self.cwd, "s1", self.tr)
+        tid = store.current_thread(self.cwd)
+        seen, notices = [], []
+        orig, fake = self.fake_cli(seen)
+        builder.command = fake
+        os.environ.pop("SUPER_COMPACT_BUILDER")
+        os.environ["FAKE_BUILDER_MODE"] = mode
+        try:
+            cfg = self.codex_cfg(notices)
+            results = [builder.call(tid, "a prompt", f"t{i}", cfg) for i in range(calls)]
+            label = builder.writer(cfg)["label"]  # while the real agent CLI is configured
+        finally:
+            builder.command = orig
+            os.environ["SUPER_COMPACT_BUILDER"] = FAKE
+            os.environ.pop("CODEX_HOME", None)
+        return tid, seen, notices, results, label
+
+    def test_codex_writes_through_codex_exec_with_its_cheap_model(self):
+        tid, seen, notices, results, label = self.run_writer("jsonl")
+        self.assertEqual(label, "gpt-6-luna via codex exec")
+        argv = seen[0]
+        self.assertEqual(argv[:3], ["codex", "exec", "-"])
+        for flag in ("--ephemeral", "--sandbox", "-o"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("-m") + 1], "gpt-6-luna")
+        self.assertIn("```json", results[0])  # read from the -o file, not from the event stream
+        rec = store.read_jsonl(store.path(tid, "build-log.jsonl"))[-1]
+        self.assertEqual((rec["agent"], rec["writer"]), ("codex", "gpt-6-luna"))
+        self.assertEqual(notices, [])
+
+    def test_refused_model_falls_back_to_the_active_one_and_says_so(self):
+        tid, seen, notices, results, label = self.run_writer("refuse-model", calls=2)
+        self.assertEqual(len(seen), 3)  # refused, fallback, then the next call goes straight to the active model
+        self.assertNotIn("-m", seen[1])
+        self.assertNotIn("-m", seen[2])
+        self.assertEqual(len(notices), 1)
+        self.assertIn("gpt-6-luna is not available to codex exec; writing with gpt-6.2-sol instead", notices[0])
+        self.assertIn("config codex_model", notices[0])
+        self.assertEqual(label, "gpt-6.2-sol via codex exec (fallback: gpt-6-luna unavailable)")
+        log = store.read_jsonl(store.path(tid, "build-log.jsonl"))
+        self.assertTrue(any("notice" in r for r in log))
+        self.assertEqual(log[-1]["writer"], "active:gpt-6.2-sol")
+
+    def test_real_model_refusals_are_recognized(self):
+        from super_compact.builder import MODEL_REFUSED
+        real = [  # verbatim from claude -p and codex exec with a nonexistent model (2026-11-27)
+            '[claude-code:unrecognized_model] {"model":"claude-nonexistent-9","query_source":"sdk"}',
+            "There's an issue with the selected model (claude-nonexistent-9). It may not exist or you may "
+            "not have access to it. Run --model to pick a different model.",
+            "ERROR: The 'gpt-nonexistent-9' model is not supported when using Codex with a ChatGPT account.",
+        ]
+        for text in real:
+            self.assertTrue(MODEL_REFUSED.search(text), text)
+        for text in ("builder timed out", "rate limit exceeded, retry later", "API Error: 529 overloaded"):
+            self.assertFalse(MODEL_REFUSED.search(text), text)  # other failures must not switch models
+
+    def test_status_names_the_writers(self):
+        self.session(1)
+        ops.checkpoint(self.cwd, "s1", self.tr)
+        os.environ.pop("SUPER_COMPACT_BUILDER")
+        try:
+            text = ops.status(self.cwd)
+        finally:
+            os.environ["SUPER_COMPACT_BUILDER"] = FAKE
+        self.assertIn("claude-code: claude-haiku-5-5 via claude -p", text)
+        self.assertIn("codex: gpt-6-luna via codex exec", text)
 
     def test_compact_request_detection(self):
         def turns(cmd):

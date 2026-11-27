@@ -11,9 +11,8 @@
     },
     "model": {
       "type": "string",
-      "title": "Builder model",
-      "description": "Model that records the conversation. Start with Haiku; switch to Sonnet if the resume quality falls short.",
-      "options": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+      "title": "Writer model",
+      "description": "Cheap Claude model that writes the conversation graph through claude -p (your Anthropic quota), never the main agent. Any model id claude -p accepts; if it is refused, the active model writes and super-compact says so.",
       "default": "claude-haiku-5-5"
     }
   }

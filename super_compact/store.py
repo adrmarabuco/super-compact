@@ -14,8 +14,12 @@ Layout (see DESIGN.md):
 import contextlib, hashlib, json, os, time, uuid
 
 DEFAULT_CONFIG = {
-    "builder": None,             # command list; None = default `claude -p` (see builder.py)
-    "model": "claude-haiku-5-5",  # cheapest first; claude-sonnet-5-5 if quality falls short (the pilot used Opus)
+    "builder": None,             # custom command for every agent; None = each agent's own CLI (see builder.py)
+    # The writer is a cheap model of the agent that triggers the save, never the main agent itself.
+    # These are starting points, not a list of supported models: models change, so set your own with
+    # `super-compact config claude_model <id>`; a model the CLI refuses falls back to the active one.
+    "claude_model": "claude-haiku-5-5",
+    "codex_model": "gpt-6-luna",
     "tail_chars": 15000,
     "degraded_tail_chars": 40000,
     "segment_chars": 120000,     # one builder call never sees more raw text than this
@@ -38,7 +42,8 @@ def home():
     return os.path.abspath(os.environ.get("SUPER_COMPACT_HOME") or os.path.join(os.path.expanduser("~"), ".super-compact"))
 
 
-PLUGIN_OPTIONS = ("auto_save", "model")  # userConfig keys in .claude-plugin/plugin.json
+PLUGIN_OPTIONS = {"auto_save": "auto_save", "model": "claude_model"}  # userConfig key -> config key
+ALIASES = {"model": "claude_model"}  # older config files and commands
 
 
 def option_value(key, raw):
@@ -54,9 +59,14 @@ def config():
     cfg = dict(DEFAULT_CONFIG)
     p = os.path.join(home(), "config.json")
     if os.path.exists(p):
-        cfg.update(read_json(p))
-    for key in PLUGIN_OPTIONS:
-        v = option_value(key, os.environ.get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}"))
+        saved = read_json(p)
+        for old, new in ALIASES.items():
+            if old in saved and new not in saved:
+                saved[new] = saved[old]
+            saved.pop(old, None)
+        cfg.update(saved)
+    for option, key in PLUGIN_OPTIONS.items():
+        v = option_value(key, os.environ.get(f"CLAUDE_PLUGIN_OPTION_{option.upper()}"))
         if v is not None:
             cfg[key] = v
     return cfg
@@ -64,6 +74,7 @@ def config():
 
 def set_config(key, value):
     """Persist one key in <home>/config.json (value parsed as JSON when it can be: numbers, null, lists)."""
+    key = ALIASES.get(key, key)
     if key not in DEFAULT_CONFIG:
         raise SystemExit(f"unknown config key {key!r}; known: {', '.join(DEFAULT_CONFIG)}")
     try:
