@@ -15,26 +15,65 @@ import contextlib, hashlib, json, os, time, uuid
 
 DEFAULT_CONFIG = {
     "builder": None,             # command list; None = default `claude -p` (see builder.py)
-    "model": "claude-opus-5-5",  # the model the pilot validated; cheaper models are untested (P3)
+    "model": "claude-haiku-5-5",  # cheapest first; claude-sonnet-5-5 if quality falls short (the pilot used Opus)
     "tail_chars": 15000,
     "degraded_tail_chars": 40000,
     "segment_chars": 120000,     # one builder call never sees more raw text than this
-    "checkpoint_min_chars": 20000,  # a checkpoint below this skips the builder (handoff always builds)
+    "auto_save": True,           # the Stop hook saves in background after each turn (plugin setting auto_save)
+    "auto_save_chars": 60000,    # ... and calls the builder only once this much is unsaved
+    "save_min_chars": 20000,     # a manual save below this skips the builder unless --force (compact always builds)
     "builder_timeout": 600,
-    "lock_timeout": 30,
-    "locate_window": 600,  # without --session, transcripts written this close to the newest are all candidates
+    "effort": None,              # builder `--effort` (low|medium|high|...); None = the CLI default
+    "lock_timeout": 30,          # a handoff waits this long for a lock held by something else
+    "compact_wait": 900,         # ... and up to this long while a save is visibly building
+    "locate_window": 600,        # without --session, transcripts written this close to the newest are candidates
+    "pending_max_age": 7200,     # SessionStart ignores a handoff older than this (seconds)
+    "inject_chars": 9500,        # Claude Code caps hook-injected context at 10,000 characters
 }
+
+NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW: no console pops up
 
 
 def home():
     return os.path.abspath(os.environ.get("SUPER_COMPACT_HOME") or os.path.join(os.path.expanduser("~"), ".super-compact"))
 
 
+PLUGIN_OPTIONS = ("auto_save", "model")  # userConfig keys in .claude-plugin/plugin.json
+
+
+def option_value(key, raw):
+    if raw is None or raw.strip() == "" or raw.startswith("${"):  # unset or unsubstituted
+        return None
+    if isinstance(DEFAULT_CONFIG[key], bool):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return raw.strip()
+
+
 def config():
+    """Defaults < <home>/config.json < plugin settings (CLAUDE_PLUGIN_OPTION_<KEY>, set by Claude Code in hooks)."""
     cfg = dict(DEFAULT_CONFIG)
     p = os.path.join(home(), "config.json")
     if os.path.exists(p):
         cfg.update(read_json(p))
+    for key in PLUGIN_OPTIONS:
+        v = option_value(key, os.environ.get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}"))
+        if v is not None:
+            cfg[key] = v
+    return cfg
+
+
+def set_config(key, value):
+    """Persist one key in <home>/config.json (value parsed as JSON when it can be: numbers, null, lists)."""
+    if key not in DEFAULT_CONFIG:
+        raise SystemExit(f"unknown config key {key!r}; known: {', '.join(DEFAULT_CONFIG)}")
+    try:
+        value = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        pass
+    p = os.path.join(home(), "config.json")
+    cfg = read_json(p, {})
+    cfg[key] = value
+    write_json(p, cfg)
     return cfg
 
 

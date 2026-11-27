@@ -44,7 +44,10 @@ def candidates(cwd, window):
 
 def transcript_for(cwd, session_id):
     p = os.path.join(projects_root(), project_key(cwd), session_id + ".jsonl")
-    return p if os.path.exists(p) else None
+    if os.path.exists(p):
+        return p
+    found = glob.glob(os.path.join(projects_root(), "*", session_id + ".jsonl"))
+    return found[0] if found else None
 
 
 def text_of(content):

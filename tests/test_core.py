@@ -41,7 +41,7 @@ class Base(unittest.TestCase):
         self.cwd = os.path.join(self.tmp, "proj")
         os.makedirs(self.cwd)
         self.tr = os.path.join(self.tmp, "s1.jsonl")
-        store.write_json(os.path.join(store.home(), "config.json"), {"checkpoint_min_chars": 0, "tail_chars": 2000})
+        store.write_json(os.path.join(store.home(), "config.json"), {"save_min_chars": 0, "tail_chars": 2000})
 
     def tearDown(self):
         for k, v in self.env.items():
@@ -114,6 +114,14 @@ class GraphTest(unittest.TestCase):
         d, _ = graph.validate({"nodes": [{"id": "D2", "type": "decision", "supersedes": ["D1"]}]}, existing)
         self.assertEqual(d["status_updates"], [{"id": "D1", "status": "superseded", "time": "", "refs": []}])
 
+    def test_delta_prompt_examples_are_valid_json_lines(self):
+        from super_compact import builder
+        for want_state in (False, True):
+            p = builder.delta_prompt({"language": "English"}, [], "T1–T2", "SEG", want_state)
+            out = p[p.index("## Output"):].splitlines()
+            rows = [json.loads(line) for line in out if line.startswith("{")]
+            self.assertEqual([next(iter(r)) for r in rows], ["language", "node", "status"] + (["state"] if want_state else []))
+
     def test_index_hierarchy(self):
         nodes = graph.apply_deltas([{"nodes": [
             {"id": "T1", "type": "task", "status": "open", "title": "filho", "parent": "G1"},
@@ -152,7 +160,7 @@ class FlowTest(Base):
         tr2 = os.path.join(self.tmp, "s2.jsonl")
         write_lines(tr2, [user("continue")])
         pack = ops.cont(self.cwd, session_id="s2", transcript=tr2)
-        for part in ("resume package", "## State at handoff", "## Index", "- G1 [goal", "## Last turns", tr2):
+        for part in ("resume package", "## State at compaction", "## Index", "- G1 [goal", "## Last turns", tr2):
             self.assertIn(part, pack)
         self.assertFalse(os.path.exists(store.path(t["id"], "handoff.pending")))
         t = store.load(t["id"])
@@ -179,7 +187,7 @@ class FlowTest(Base):
         t, degraded = ops.handoff(self.cwd, "s1", self.tr)
         self.assertIn("builder failed", degraded)
         self.assertEqual(t["built_upto"], 0)
-        self.assertIn("Degraded handoff", read(store.path(t["id"], "state.md")))
+        self.assertIn("Degraded compaction", read(store.path(t["id"], "state.md")))
         self.assertIn("T0012", read(store.path(t["id"], "tail.md")))
         os.environ["FAKE_BUILDER_MODE"] = "ok"
         self.assertIn("built up to T0012", ops.checkpoint(self.cwd, "s1", self.tr))  # turns kept, built later
@@ -190,7 +198,7 @@ class FlowTest(Base):
         ops.checkpoint(self.cwd, "s1", self.tr)
         tid = store.current_thread(self.cwd)
         self.assertTrue(os.path.exists(store.path(tid, "raw", "delta-0001-repair.txt")))
-        self.assertEqual(graph.apply_deltas(ops.events(tid))[0]["title"], "Reparado")
+        self.assertEqual(graph.apply_deltas(ops.events(tid))[0]["title"], "Consertada")  # only bad lines repaired
         os.environ["FAKE_BUILDER_MODE"] = "claude-json"
         self.session(1)
         ops.checkpoint(self.cwd, "s1", self.tr)
@@ -198,7 +206,7 @@ class FlowTest(Base):
         self.assertEqual(log[-1]["cost"], 0.01)
 
     def test_state_only_handoff_and_chunking(self):
-        store.write_json(os.path.join(store.home(), "config.json"), {"checkpoint_min_chars": 0, "segment_chars": 1500})
+        store.write_json(os.path.join(store.home(), "config.json"), {"save_min_chars": 0, "segment_chars": 1500})
         self.session(4)
         ops.checkpoint(self.cwd, "s1", self.tr)
         tid = store.current_thread(self.cwd)
@@ -230,7 +238,7 @@ class FlowTest(Base):
         ops.checkpoint(self.cwd, "s1", self.tr)
         tid = store.current_thread(self.cwd)
         with store.lock(tid, timeout=1):
-            self.assertIn("another checkpoint", ops.checkpoint(self.cwd, "s1", self.tr))
+            self.assertIn("another save", ops.checkpoint(self.cwd, "s1", self.tr))
 
     def test_stale_copy_does_not_drop_a_linked_session(self):
         self.session(1)
@@ -248,13 +256,119 @@ class FlowTest(Base):
         self.session(1)
         write_lines(self.tr, [
             user("rode o super-compact handoff"),
-            assistant([{"type": "tool_use", "name": "Bash", "input": {"command": "python C:/x/super-compact.py handoff"}}]),
-            user("/super-compact:handoff"),
+            assistant([{"type": "tool_use", "name": "Bash", "input": {"command": "python C:/x/super-compact.py compact"}}]),
+            user("/super-compact:compact"),
         ])
         t, _ = ops.handoff(self.cwd, "s1", self.tr)
         state = read(store.path(t["id"], "state.md"))
         self.assertIn("> pedido 0", state)
         self.assertNotIn("rode o super-compact", state)
+
+    def test_jsonl_answer(self):
+        os.environ["FAKE_BUILDER_MODE"] = "jsonl"
+        self.session(2)
+        t, _ = ops.handoff(self.cwd, "s1", self.tr)
+        self.assertEqual([n["id"] for n in graph.apply_deltas(ops.events(t["id"]))], ["G1", "T1"])
+        self.assertEqual(store.load(t["id"])["language"], "Portuguese")
+        self.assertIn("Implementar o núcleo", read(store.path(t["id"], "state.md")))
+
+    def test_jsonl_bad_lines_cost_only_themselves(self):
+        os.environ["FAKE_BUILDER_MODE"] = "jsonl-bad"
+        self.session(1)
+        ops.checkpoint(self.cwd, "s1", self.tr)
+        tid = store.current_thread(self.cwd)
+        self.assertEqual([n["id"] for n in graph.apply_deltas(ops.events(tid))], ["G1", "T1", "Q1"])
+        self.assertIn("Consertada", read(store.path(tid, "raw", "delta-0001-repair.txt")))
+        prompt_log = store.read_jsonl(store.path(tid, "build-log.jsonl"))
+        self.assertLess(prompt_log[-1]["prompt_chars"], 1000)  # the repair call carries one line, not the answer
+
+    def test_progress_lines(self):
+        import io
+        self.session(3)
+        out = io.StringIO()
+        ops.checkpoint(self.cwd, "s1", self.tr, out=out)
+        text = out.getvalue()
+        self.assertIn("1 builder call(s), about", text)
+        self.assertIn("[1/1] T0001–T0012", text)
+        self.assertIn("[1/1] done in", text)
+        self.assertIn("recorded up to T0012", text)
+        self.assertFalse(os.path.exists(store.path(store.current_thread(self.cwd), "progress.json")))
+
+    def test_status_shows_running_build(self):
+        self.session(1)
+        ops.checkpoint(self.cwd, "s1", self.tr)
+        tid = store.current_thread(self.cwd)
+        ops.set_progress(tid, step=2, steps=3, turns="T0100–T0200", started=store.now(), eta_secs=90)
+        self.assertRegex(ops.status(self.cwd), r"building  step 2/3 \(T0100–T0200\), about 1 min \d\d s left")
+
+    def test_auto_checkpoint_waits_for_threshold(self):
+        store.write_json(os.path.join(store.home(), "config.json"), {"auto_save_chars": 100000})
+        self.session(2)
+        self.assertIn("below", ops.checkpoint(self.cwd, "s1", self.tr, auto=True))
+        self.assertIn("built up to", ops.checkpoint(self.cwd, "s1", self.tr, force=True))
+
+    def test_stop_hook_spawns_auto_checkpoint(self):
+        calls = []
+        orig = ops.spawn_background
+        ops.spawn_background = calls.append
+        try:
+            ops.stop({"session_id": "s1", "transcript_path": self.tr, "cwd": self.cwd})
+        finally:
+            ops.spawn_background = orig
+        self.assertEqual(calls, [["save", "--cwd", self.cwd, "--quiet", "--session", "s1",
+                                  "--transcript", self.tr, "--auto"]])
+
+    def test_config_command_and_default_model(self):
+        from super_compact import builder
+        self.assertEqual(store.DEFAULT_CONFIG["model"], "claude-haiku-5-5")
+        store.set_config("model", "claude-sonnet-5-5")
+        store.set_config("effort", "low")
+        os.environ.pop("SUPER_COMPACT_BUILDER")
+        try:
+            cmd = builder.command(store.config())
+        finally:
+            os.environ["SUPER_COMPACT_BUILDER"] = FAKE
+        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(cmd[-2:], ["--effort", "low"])
+        self.assertEqual(store.config()["save_min_chars"], 0)  # other keys kept
+        with self.assertRaises(SystemExit):
+            store.set_config("modle", "x")
+
+    def test_auto_save_setting_turns_the_stop_hook_off(self):
+        calls = []
+        orig = ops.spawn_background
+        ops.spawn_background = calls.append
+        payload = {"session_id": "s1", "transcript_path": self.tr, "cwd": self.cwd}
+        try:
+            store.set_config("auto_save", "false")
+            ops.stop(payload)
+            self.assertEqual(calls, [])
+            os.environ["CLAUDE_PLUGIN_OPTION_AUTO_SAVE"] = "true"  # plugin setting wins over config.json
+            ops.stop(payload)
+            self.assertEqual(len(calls), 1)
+            os.environ["CLAUDE_PLUGIN_OPTION_AUTO_SAVE"] = "false"
+            store.set_config("auto_save", "true")
+            ops.stop(payload)
+            self.assertEqual(len(calls), 1)
+        finally:
+            ops.spawn_background = orig
+            os.environ.pop("CLAUDE_PLUGIN_OPTION_AUTO_SAVE", None)
+
+    def test_plugin_model_option_and_placeholder(self):
+        os.environ["CLAUDE_PLUGIN_OPTION_MODEL"] = "${user_config.model}"  # unsubstituted: ignored
+        try:
+            self.assertEqual(store.config()["model"], "claude-haiku-5-5")
+            os.environ["CLAUDE_PLUGIN_OPTION_MODEL"] = "claude-sonnet-5-5"
+            self.assertEqual(store.config()["model"], "claude-sonnet-5-5")
+        finally:
+            os.environ.pop("CLAUDE_PLUGIN_OPTION_MODEL", None)
+
+    def test_compact_request_detection(self):
+        def turns(cmd):
+            return [{"id": "T0001", "kind": "user", "text": "faz isso"}, {"id": "T0002", "kind": "tool", "text": f"Bash(command={cmd})"}]
+        self.assertTrue(ops.is_handoff_request(turns('python "C:/a/super-compact.py" compact --cwd x'), 0))
+        self.assertFalse(ops.is_handoff_request(turns("python C:/a/super-compact.py status --cwd C:/Apps/super-compact"), 0))
+        self.assertFalse(ops.is_handoff_request(turns("grep -n compact super_compact/ops.py"), 0))
 
     def test_builder_env_guard(self):
         os.environ["SUPER_COMPACT_BUILDER_RUNNING"] = "1"
@@ -326,13 +440,77 @@ class LocateTest(Base):
             ops.cont(self.cwd)
 
 
+class HookTest(Base):
+    def handoff(self, n=3):
+        self.session(n)
+        t, _ = ops.handoff(self.cwd, "s1", self.tr)
+        return t["id"]
+
+    def payload(self, **kw):
+        return {"session_id": "s2", "transcript_path": os.path.join(self.tmp, "s2.jsonl"), "cwd": self.cwd,
+                "hook_event_name": "SessionStart", "source": "clear", **kw}
+
+    def test_clear_after_handoff_injects_package(self):
+        tid = self.handoff()
+        pack = ops.session_start(self.payload())
+        self.assertIn("## State at compaction", pack)
+        self.assertLessEqual(len(pack), store.config()["inject_chars"])
+        self.assertFalse(os.path.exists(store.path(tid, "handoff.pending")))
+        self.assertEqual([s["session_id"] for s in store.load(tid)["sessions"]], ["s1", "s2"])
+        self.assertEqual(ops.session_start(self.payload(session_id="s3")), "")  # consumed once
+
+    def test_big_package_points_to_file(self):
+        store.write_json(os.path.join(store.home(), "config.json"), {"save_min_chars": 0, "tail_chars": 50000})
+        tid = self.handoff(30)
+        pack = ops.session_start(self.payload())
+        self.assertLessEqual(len(pack), 9500)
+        self.assertIn("Read this first", pack)
+        self.assertIn("## Last turns", read(store.path(tid, "continue.md")))
+
+    def test_ignored_without_pending_or_when_stale_or_startup(self):
+        self.assertEqual(ops.session_start(self.payload()), "")
+        tid = self.handoff()
+        self.assertEqual(ops.session_start(self.payload(source="startup")), "")
+        hp = store.read_json(store.path(tid, "handoff.pending"))
+        hp["ts"] = "2020-01-01T00:00:00"
+        store.write_json(store.path(tid, "handoff.pending"), hp)
+        self.assertEqual(ops.session_start(self.payload()), "")
+
+    def test_cli_hook_prints_json_and_never_fails(self):
+        import subprocess
+        self.handoff()
+        shim = os.path.join(ROOT, "super-compact.py")
+        p = subprocess.run([sys.executable, shim, "hook", "session-start"], input=json.dumps(self.payload()).encode(),
+                           capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.decode("utf-8"))
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("resume package", out["hookSpecificOutput"]["additionalContext"])
+        p = subprocess.run([sys.executable, shim, "hook", "session-start"], input=b"not json", capture_output=True)
+        self.assertEqual((p.returncode, p.stdout), (0, b""))
+        self.assertIn("JSONDecodeError", read(os.path.join(store.home(), "hook-errors.log")))
+
+
+class PluginTest(unittest.TestCase):
+    def test_manifest_hooks_and_skills(self):
+        self.assertEqual(json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))["name"], "super-compact")
+        hooks = json.loads(read(os.path.join(ROOT, "hooks", "hooks.json")))["hooks"]
+        self.assertIn("hook session-start", hooks["SessionStart"][0]["hooks"][0]["command"])
+        for name in ("compact", "save", "resume", "status"):
+            text = read(os.path.join(ROOT, "skills", name, "SKILL.md"))
+            self.assertIn("${CLAUDE_PLUGIN_ROOT}/super-compact.py", text)
+            self.assertNotIn("handoff", text)
+            self.assertIn("disable-model-invocation: true", text)
+
+
 class ShimTest(unittest.TestCase):
     def test_runs_from_another_directory(self):
         import subprocess
         p = subprocess.run([sys.executable, os.path.join(ROOT, "super-compact.py"), "--help"],
                            capture_output=True, text=True, cwd=tempfile.gettempdir())
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("checkpoint", p.stdout)
+        self.assertIn("compact", p.stdout)
+        self.assertIn("resume", p.stdout)
 
 
 if __name__ == "__main__":

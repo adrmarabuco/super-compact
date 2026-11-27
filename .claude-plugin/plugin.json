@@ -1,0 +1,20 @@
+{
+  "name": "super-compact",
+  "version": "0.1.0",
+  "description": "Replaces native compaction with an incremental context graph: /super-compact:compact before /clear, resume package injected after it.",
+  "userConfig": {
+    "auto_save": {
+      "type": "boolean",
+      "title": "Save automatically",
+      "description": "After each turn, record the conversation in the background (calls the builder model about every 60k characters). Turn off to save only with /super-compact:save or /super-compact:compact.",
+      "default": true
+    },
+    "model": {
+      "type": "string",
+      "title": "Builder model",
+      "description": "Model that records the conversation. Start with Haiku; switch to Sonnet if the resume quality falls short.",
+      "options": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+      "default": "claude-haiku-5-5"
+    }
+  }
+}

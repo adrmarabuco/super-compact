@@ -35,6 +35,16 @@ else:
                            "unvalidated": ["handoff"], "constraints": ["não commitar"]}
 
 text = "```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```"
+if mode in ("jsonl", "jsonl-bad") and "nodes" in answer:
+    lines = [{"language": answer["language"]}] + [{"node": n} for n in answer["nodes"]] + \
+            [{"status": u} for u in answer["status_updates"]] + ([{"state": answer["state"]}] if "state" in answer else [])
+    rows = [json.dumps(r, ensure_ascii=False) for r in lines]
+    if mode == "jsonl-bad":
+        rows[1] = rows[1].replace('", "type"', '"; "type"')  # the local fix handles this one
+        rows.append('{"node": {"id": "Q1", "type": "open_question", "title": "Quebrada" "status": "open"}}')
+    text = "```jsonl\n" + "\n".join(rows) + "\n```"
+if "fails to parse" in prompt and "one JSON object per line" in prompt:
+    text = '```jsonl\n{"node": {"id": "Q1", "type": "open_question", "title": "Consertada", "status": "open"}}\n```'
 if mode == "bad-json" and "fails to parse" not in prompt:
     text = '```json\n{"nodes": [ {"id": "T1",, } ]}\n```'
 if mode == "claude-json":

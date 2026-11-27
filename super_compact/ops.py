@@ -1,5 +1,5 @@
 """Core operations behind the CLI: ingest, build, render, checkpoint, handoff, continue, status."""
-import json, os, re, subprocess, sys
+import json, os, re, subprocess, sys, time
 
 from . import builder, claude_code, graph, store
 
@@ -113,33 +113,78 @@ def events(tid):
     return store.read_jsonl(store.path(tid, "deltas.jsonl"))
 
 
-def build(t, cfg, want_state=False, timeout=None):
-    """Turn unbuilt turns into deltas (one builder call per chunk). Returns the state dict or None."""
+def secs_per_char(tid):
+    """Builder speed measured on this machine (all threads' logs), for time estimates."""
+    rates = []
+    for other in store.all_threads()[-10:]:
+        for r in store.read_jsonl(store.path(other, "build-log.jsonl")):
+            if r.get("rc") == 0 and r.get("prompt_chars", 0) > 20000 and not r["tag"].endswith("repair"):
+                rates.append(r["secs"] / r["prompt_chars"])
+    return sorted(rates)[len(rates) // 2] if rates else 0.0006
+
+
+def fmt_secs(s):
+    s = int(s)
+    return f"{s // 60} min {s % 60:02d} s" if s >= 60 else f"{s} s"
+
+
+def say(msg, out):
+    if out:
+        print(msg, file=out, flush=True)
+
+
+def set_progress(tid, **kw):
+    if kw:
+        store.write_json(store.path(tid, "progress.json"), {"pid": os.getpid(), "updated": store.now(), **kw})
+    elif os.path.exists(store.path(tid, "progress.json")):
+        os.remove(store.path(tid, "progress.json"))
+
+
+def build(t, cfg, want_state=False, timeout=None, out=None):
+    """Turn unbuilt turns into deltas (one builder call per chunk). Returns the state dict or None.
+    With `out`, prints one line per step; always keeps progress.json current for `status`."""
     state = None
     parts = chunks(unbuilt(t), cfg["segment_chars"])
-    for i, part in enumerate(parts):
-        nodes = graph.apply_deltas(events(t["id"]))
-        rng = f"{part[0]['id']}–{part[-1]['id']}"
-        last = want_state and i == len(parts) - 1
-        prompt = builder.delta_prompt(t, nodes, rng, graph.fmt_turns(part), last)
-        seq = t["seq"] + 1
-        raw = builder.call_json(t["id"], prompt, f"delta-{seq:04d}", cfg, timeout)
-        if not isinstance(raw, dict):
-            raise builder.BuilderError(f"delta-{seq:04d}: builder output is not a JSON object")
-        delta, warnings = graph.validate(raw, nodes)
-        ev = {"seq": seq, "ts": store.now(), "turns": [part[0]["id"], part[-1]["id"]], **delta}
-        if warnings:
-            ev["warnings"] = warnings
-        store.append_jsonl(store.path(t["id"], "deltas.jsonl"), [ev])
-        lang = raw.get("language").strip() if isinstance(raw.get("language"), str) else ""
+    if not parts:
+        return None
+    rate = secs_per_char(t["id"])
+    sizes = [len(graph.fmt_turns(p)) + 8000 for p in parts]  # + prompt and graph overhead
+    say(f"super-compact: {sum(len(p) for p in parts)} turns to record, {len(parts)} builder call(s), "
+        f"about {fmt_secs(rate * sum(sizes))}", out)
+    started = time.time()
+    try:
+        for i, part in enumerate(parts):
+            nodes = graph.apply_deltas(events(t["id"]))
+            rng = f"{part[0]['id']}–{part[-1]['id']}"
+            last = want_state and i == len(parts) - 1
+            prompt = builder.delta_prompt(t, nodes, rng, graph.fmt_turns(part), last)
+            seq = t["seq"] + 1
+            eta = rate * sum(sizes[i:])
+            set_progress(t["id"], step=i + 1, steps=len(parts), turns=rng, started=store.now(),
+                         eta_secs=round(eta))
+            say(f"[{i + 1}/{len(parts)}] {rng} ({len(prompt) // 1000}k chars)…", out)
+            t0 = time.time()
+            raw, warnings = builder.call_delta(t["id"], prompt, f"delta-{seq:04d}", cfg, timeout)
+            delta, more = graph.validate(raw, nodes)
+            warnings += more
+            ev = {"seq": seq, "ts": store.now(), "turns": [part[0]["id"], part[-1]["id"]], **delta}
+            if warnings:
+                ev["warnings"] = warnings
+            store.append_jsonl(store.path(t["id"], "deltas.jsonl"), [ev])
+            lang = raw.get("language").strip() if isinstance(raw.get("language"), str) else ""
 
-        def apply(t, seq=seq, upto=graph.tid_num(part[-1]), lang=lang):
-            t["seq"], t["built_upto"] = seq, upto
-            if lang and not t.get("language"):
-                t["language"] = lang
-        t = store.update(t["id"], apply)
-        if last and isinstance(raw.get("state"), dict):
-            state = raw["state"]
+            def apply(t, seq=seq, upto=graph.tid_num(part[-1]), lang=lang):
+                t["seq"], t["built_upto"] = seq, upto
+                if lang and not t.get("language"):
+                    t["language"] = lang
+            t = store.update(t["id"], apply)
+            if last and isinstance(raw.get("state"), dict):
+                state = raw["state"]
+            say(f"[{i + 1}/{len(parts)}] done in {fmt_secs(time.time() - t0)}: {len(delta['nodes'])} new nodes, "
+                f"{len(delta['status_updates'])} status updates" + (f", {len(warnings)} warnings" if warnings else ""), out)
+    finally:
+        set_progress(t["id"])
+    say(f"super-compact: recorded up to T{t['built_upto']:04d} in {fmt_secs(time.time() - started)}", out)
     return state
 
 
@@ -154,31 +199,34 @@ def render(tid):
 
 # ---------- checkpoint ----------
 
-def spawn_background(argv, tid):
-    log = open(store.path(tid, "background.log"), "a", encoding="utf-8")  # inherited by the child
-    kw = {}
-    if os.name == "nt":
-        kw["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kw["start_new_session"] = True
-    subprocess.Popen([sys.executable, "-m", "super_compact", *argv], stdout=log, stderr=log,
-                     stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **kw)
+def spawn_background(argv):
+    """Detached child with no console window (a console-less child would make claude.exe open one)."""
+    os.makedirs(os.path.join(store.home(), "logs"), exist_ok=True)
+    with open(os.path.join(store.home(), "logs", "background.log"), "a", encoding="utf-8") as log:
+        if os.name == "nt":
+            kw = {"creationflags": store.NO_WINDOW["creationflags"] | subprocess.CREATE_NEW_PROCESS_GROUP}
+        else:
+            kw = {"start_new_session": True}
+        subprocess.Popen([sys.executable, "-m", "super_compact", *argv], stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **kw)
 
 
-def checkpoint(cwd, session_id=None, transcript=None, force=False, background=False):
+def checkpoint(cwd, session_id=None, transcript=None, force=False, background=False, auto=False, out=None):
     if os.environ.get("SUPER_COMPACT_BUILDER_RUNNING"):
         return "skipped: running inside the builder"
     cfg = store.config()
-    t = resolve(cwd, session_id, transcript)
     if background:
-        s = t["sessions"][-1] if not session_id else next(x for x in t["sessions"] if x["session_id"] == session_id)
-        argv = ["checkpoint", "--cwd", cwd, "--session", s["session_id"]]
-        if s.get("transcript_path"):
-            argv += ["--transcript", s["transcript_path"]]
-        if force:
-            argv.append("--force")
-        spawn_background(argv, t["id"])
-        return f"checkpoint started in background for thread {t['id']}"
+        session_id, transcript = session_args(cwd, session_id, transcript)
+        argv = ["save", "--cwd", cwd, "--quiet"]
+        argv += ["--session", session_id] if session_id else []
+        argv += ["--transcript", transcript] if transcript else []
+        argv += ["--force"] if force else []
+        argv += ["--auto"] if auto else []
+        spawn_background(argv)
+        return "save started in background"
+    t = resolve(cwd, session_id, transcript)
+    if auto:
+        force, cfg = False, dict(cfg, save_min_chars=cfg["auto_save_chars"])
     try:
         with store.lock(t["id"], timeout=0):
             t, n = ingest(t)
@@ -186,11 +234,11 @@ def checkpoint(cwd, session_id=None, transcript=None, force=False, background=Fa
             size = len(graph.fmt_turns(pending)) if pending else 0
             if not pending:
                 return f"thread {t['id']}: nothing new ({n} turns ingested)"
-            if size < cfg["checkpoint_min_chars"] and not force:
+            if size < cfg["save_min_chars"] and not force:
                 return (f"thread {t['id']}: {n} turns ingested; {size} chars unbuilt, below "
-                        f"checkpoint_min_chars={cfg['checkpoint_min_chars']} (use --force)")
+                        f"the {cfg['save_min_chars']}-char minimum (use --force)")
             try:
-                build(t, cfg)
+                build(t, cfg, out=out)
             except builder.BuilderError as e:
                 render(t["id"])
                 return f"thread {t['id']}: {n} turns ingested; build failed, turns kept for the next run: {e}"
@@ -198,12 +246,12 @@ def checkpoint(cwd, session_id=None, transcript=None, force=False, background=Fa
             nodes = render(t["id"])
             return f"thread {t['id']}: {n} turns ingested, built up to T{t['built_upto']:04d}, {len(nodes)} nodes"
     except store.LockTimeout:
-        return f"thread {t['id']}: another checkpoint is running; skipped"
+        return f"thread {t['id']}: another save is running ({progress_line(t['id'])}); skipped"
 
 
 # ---------- handoff ----------
 
-HANDOFF_CALL = re.compile(r"super[-_]compact(\.py)?\b.*\bhandoff\b|/super-compact:handoff")
+HANDOFF_CALL = re.compile(r"super[-_]compact(\.py)?\"?\s+(compact|handoff)\b|/super-compact:(compact|handoff)\b")
 
 
 def is_handoff_request(ts, i):
@@ -251,14 +299,17 @@ def state_md(t, ts, state, degraded):
     since = t.get("last_handoff_turn", 0)
     seg = [x for x in ts if graph.tid_num(x) > since]
     lu = last_user(ts)
-    out = [f"## State at handoff ({store.now()})"]
+    out = [f"## State at compaction ({store.now()})"]
     if degraded:
-        out.append(f"\n> Degraded handoff: {degraded}. The index may lag behind; the tail below is longer to compensate.")
+        out.append(f"\n> Degraded compaction: {degraded}. The index may lag behind; the tail below is longer to compensate.")
     st = state or {}
     out.append("\n**Current task:** " + (st.get("current_task") or "(not available: read the tail)"))
     out.append("\n**Next step:** " + (st.get("next_step") or "(none declared)"))
     out.append("\n**Last user request (" + (lu["id"] if lu else "-") + "), verbatim:**\n")
-    out.append("\n".join("> " + line for line in (lu["text"] if lu else "(none)").splitlines()))
+    req = lu["text"] if lu else "(none)"
+    if len(req) > 3000:
+        req = req[:3000] + f" …[+{len(req) - 3000} chars; full text in turns.md at {lu['id']}]"
+    out.append("\n".join("> " + line for line in req.splitlines()))
     for title, key in (("Done but not validated", "unvalidated"), ("Active constraints from the user", "constraints")):
         items = [str(i) for i in st.get(key) or [] if str(i).strip()]
         out.append(f"\n**{title}:**")
@@ -269,20 +320,30 @@ def state_md(t, ts, state, degraded):
     return "\n".join(out) + "\n"
 
 
-def handoff(cwd, session_id=None, transcript=None, timeout=None):
+def wait_lock_timeout(tid, cfg, out):
+    """How long a handoff waits for the lock: long while a checkpoint is visibly building."""
+    if os.path.exists(store.path(tid, "progress.json")):
+        say(f"super-compact: waiting for the running save ({progress_line(tid)})", out)
+        return cfg["compact_wait"]
+    return cfg["lock_timeout"]
+
+
+def handoff(cwd, session_id=None, transcript=None, timeout=None, out=None):
     cfg = store.config()
     t = resolve(cwd, session_id, transcript)
     tid = t["id"]
     degraded = None
     state = None
     try:
-        with store.lock(tid, timeout=cfg["lock_timeout"]):
-            t, _ = ingest(t)
+        with store.lock(tid, timeout=wait_lock_timeout(tid, cfg, out)):
+            t, n = ingest(t)
             ts = turns(tid)
+            say(f"super-compact: {n} new turns read", out)
             try:
                 if unbuilt(t):
-                    state = build(t, cfg, want_state=True, timeout=timeout)
+                    state = build(t, cfg, want_state=True, timeout=timeout, out=out)
                 elif ts:
+                    say("super-compact: graph is up to date; writing the state block (1 builder call)…", out)
                     nodes = graph.apply_deltas(events(tid))
                     seg = graph.fmt_turns(tail_turns(ts, cfg["tail_chars"]))
                     state = builder.call_json(tid, builder.state_prompt(t, nodes, seg), f"state-{t['seq']:04d}-{store.now().replace(':', '')}", cfg, timeout)
@@ -292,7 +353,7 @@ def handoff(cwd, session_id=None, transcript=None, timeout=None):
             render(tid)
             write_handoff(t, ts, state, degraded, cfg, session_id)
     except store.LockTimeout:
-        degraded = "another checkpoint held the lock; nothing new was ingested"
+        degraded = "another save held the lock; nothing new was read"
         t = store.load(tid)
         render(tid)
         write_handoff(t, turns(tid), None, degraded, cfg, session_id)
@@ -305,7 +366,7 @@ def write_handoff(t, ts, state, degraded, cfg, session_id):
     limit = cfg["degraded_tail_chars"] if degraded else cfg["tail_chars"]
     tail = tail_turns(ts, limit)
     rng = f"{tail[0]['id']}–{tail[-1]['id']}" if tail else "(empty)"
-    store.write_atomic(store.path(tid, "tail.md"), f"## Last turns before the handoff ({rng})\n{graph.fmt_turns(tail)}")
+    store.write_atomic(store.path(tid, "tail.md"), f"## Last turns before the compaction ({rng})\n{graph.fmt_turns(tail)}")
     def apply(t):
         if ts:
             t["last_handoff_turn"] = graph.tid_num(ts[-1])
@@ -360,7 +421,62 @@ def cont(cwd, thread=None, session_id=None, transcript=None, fmt="prompt", max_c
     return out
 
 
+# ---------- agent hooks ----------
+
+def session_start(payload):
+    """SessionStart(clear|compact): if this project has a fresh pending handoff, link the new session
+    to its thread, consume the handoff and return the resume package (within the injection cap)."""
+    if os.environ.get("SUPER_COMPACT_BUILDER_RUNNING") or payload.get("source") not in ("clear", "compact"):
+        return ""
+    cfg = store.config()
+    cwd = payload.get("cwd") or os.getcwd()
+    tid = store.current_thread(cwd)
+    hp = store.read_json(store.path(tid, "handoff.pending")) if tid else None
+    if not hp:
+        return ""
+    try:
+        age = time.time() - time.mktime(time.strptime(hp["ts"], "%Y-%m-%dT%H:%M:%S"))
+    except (KeyError, ValueError):
+        age = 0
+    if age > cfg["pending_max_age"]:
+        return ""
+    sid, path = payload.get("session_id"), payload.get("transcript_path")
+    if not sid or store.find_session(sid) not in (None, tid):
+        return ""
+    store.update(tid, lambda t: store.add_session(t, claude_code.AGENT, sid, path))
+    os.remove(store.path(tid, "handoff.pending"))
+    store.set_current(cwd, tid)
+    pack = cont(cwd, thread=tid, max_chars=cfg["inject_chars"], link=False)
+    if len(pack) > cfg["inject_chars"]:  # even intro + state is too big: keep only the pointer
+        p = store.path(tid, "continue.md")
+        pack = (pack[:cfg["inject_chars"] - 400] + f"\n…[truncated]\n\n## Read this first\nThe full package is in `{p}`. Read it before doing anything else.\n")
+    return pack
+
+
+def stop(payload):
+    """Stop hook: after each turn, start a background save that builds only once `auto_save_chars`
+    are unsaved, so a later compact has little left to do. Off when the auto_save setting is false."""
+    if os.environ.get("SUPER_COMPACT_BUILDER_RUNNING") or not payload.get("session_id"):
+        return
+    if not store.config()["auto_save"]:
+        return
+    checkpoint(payload.get("cwd") or os.getcwd(), payload["session_id"], payload.get("transcript_path"),
+               background=True, auto=True)
+
+
 # ---------- inspection ----------
+
+def progress_line(tid):
+    pr = store.read_json(store.path(tid, "progress.json"))
+    if not pr:
+        return "no build running"
+    try:
+        elapsed = time.time() - time.mktime(time.strptime(pr["started"], "%Y-%m-%dT%H:%M:%S"))
+    except (KeyError, ValueError):
+        elapsed = 0
+    left = max(0, pr.get("eta_secs", 0) - elapsed)
+    return f"step {pr['step']}/{pr['steps']} ({pr['turns']}), about {fmt_secs(left)} left"
+
 
 def status(cwd, thread=None):
     tid = thread or store.current_thread(cwd)
@@ -381,6 +497,7 @@ def status(cwd, thread=None):
     lines.append(f"turns     {len(ts)} ingested, built up to T{t['built_upto']:04d}, {len([x for x in ts if graph.tid_num(x) > t['built_upto']])} unbuilt")
     lines.append(f"deltas    {t['seq']} (last {events(tid)[-1]['ts'] if t['seq'] else '-'})")
     lines.append(f"nodes     {len(nodes)} " + " ".join(f"{k}={v}" for k, v in sorted(by.items())))
+    lines.append(f"building  {progress_line(tid)}")
     hp = store.read_json(store.path(tid, "handoff.pending"))
     lines.append("handoff   " + (f"pending since {hp['ts']}" + (f" (degraded: {hp['degraded']})" if hp.get("degraded") else "") if hp else "none pending"))
     return "\n".join(lines)
