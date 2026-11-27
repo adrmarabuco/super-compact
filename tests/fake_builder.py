@@ -1,0 +1,44 @@
+"""Stand-in for the LLM builder in tests: reads the prompt on stdin, prints canned JSON.
+
+FAKE_BUILDER_MODE: "ok" (default) | "bad-json" (first answer is broken; repair works) | "fail" (exit 1)
+| "claude-json" (wraps the answer like `claude -p --output-format json`).
+Each delta answer reuses the id "T1" on purpose, so the caller's renumbering is exercised.
+"""
+import json, os, sys
+
+prompt = sys.stdin.read()
+mode = os.environ.get("FAKE_BUILDER_MODE", "ok")
+log = os.environ.get("FAKE_BUILDER_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"chars": len(prompt), "head": prompt[:120]}) + "\n")
+
+if mode == "fail":
+    sys.stderr.write("fake builder failure\n")
+    sys.exit(1)
+
+if "fails to parse" in prompt:
+    answer = {"language": "Portuguese", "nodes": [{"id": "T1", "type": "task", "title": "Reparado", "status": "open"}],
+              "status_updates": []}
+elif prompt.startswith("A working session"):
+    answer = {"current_task": "Tarefa do estado", "next_step": "Rodar os testes",
+              "unvalidated": ["parser novo"], "constraints": ["não commitar"]}
+else:
+    answer = {"language": "Portuguese",
+              "nodes": [{"id": "G1", "type": "goal", "parent": "", "title": "Objetivo", "summary": "Meta.",
+                         "status": "open", "time": "2026-11-27T10:00", "refs": ["T0001"]},
+                        {"id": "T1", "type": "task", "parent": "G1", "title": "Tarefa", "summary": "Fazer.",
+                         "status": "open", "time": "2026-11-27T10:01", "refs": ["T0002"]}],
+              "status_updates": [{"id": "T1", "status": "done", "reason": "feito"}, {"id": "Z9", "status": "done"}]}
+    if "State block" in prompt:
+        answer["state"] = {"current_task": "Implementar o núcleo", "next_step": "Escrever testes",
+                           "unvalidated": ["handoff"], "constraints": ["não commitar"]}
+
+text = "```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```"
+if mode == "bad-json" and "fails to parse" not in prompt:
+    text = '```json\n{"nodes": [ {"id": "T1",, } ]}\n```'
+if mode == "claude-json":
+    text = json.dumps({"type": "result", "is_error": False, "result": text, "total_cost_usd": 0.01,
+                       "usage": {"output_tokens": 10}})
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stdout.write(text)
