@@ -1,0 +1,20 @@
+{
+  "name": "super-compact",
+  "owner": {
+    "name": "Super Compact"
+  },
+  "interface": {
+    "displayName": "Super Compact"
+  },
+  "plugins": [
+    {
+      "name": "super-compact",
+      "source": "./",
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

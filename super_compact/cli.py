@@ -75,6 +75,7 @@ def main(argv=None):
 
     p = sub.add_parser("threads", help="list threads")
     common(p, session=False)
+    p.add_argument("--project-only", action="store_true", help="only list threads for this project")
 
     p = sub.add_parser("link", help="link an existing session to a thread")
     common(p, session=False)
@@ -125,7 +126,7 @@ def main(argv=None):
     elif a.cmd == "show":
         print(ops.show(a.cwd, a.node, a.thread))
     elif a.cmd == "threads":
-        print(ops.threads(a.cwd))
+        print(ops.threads(a.cwd, project_only=a.project_only))
     elif a.cmd == "link":
         print(ops.link(a.cwd, a.session, a.transcript, a.thread, agent=a.agent))
     elif a.cmd == "rebuild":

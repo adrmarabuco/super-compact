@@ -525,13 +525,19 @@ def show(cwd, node_id, thread=None):
     return read_text(p)
 
 
-def threads(cwd):
+def threads(cwd, *, project_only=False):
     cur = store.current_thread(cwd)
     out = []
     for tid in store.all_threads():
         t = store.load(tid)
+        if project_only and tid != cur and store.norm_cwd(t["cwd"]) != store.norm_cwd(cwd):
+            continue
         mark = "*" if tid == cur else " "
-        out.append(f"{mark} {tid}  {len(t['sessions'])} session(s)  T{t['next_turn'] - 1:04d}  {t['cwd']}")
+        row = f"{mark} {tid}  {len(t['sessions'])} session(s)  T{t['next_turn'] - 1:04d}  {t['cwd']}"
+        if project_only and tid == cur:
+            out.insert(0, row)
+        else:
+            out.append(row)
     return "\n".join(out) or "no threads"
 
 
