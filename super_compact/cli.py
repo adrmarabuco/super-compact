@@ -1,7 +1,7 @@
 """super-compact command line."""
 import argparse, json, os, sys
 
-from . import ops
+from . import claude_code, ops
 
 
 def hook(event):
@@ -32,10 +32,15 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="super-compact", description="Incremental context graph that replaces native compaction.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    def agent_opt(p):
+        p.add_argument("--agent", choices=ops.ADAPTERS, default=claude_code.AGENT,
+                       help="transcript adapter (Codex uses CODEX_THREAD_ID when --session is omitted)")
+
     def common(p, session=True):
         p.add_argument("--cwd", default=os.getcwd(), help="project directory (default: current)")
         p.add_argument("--thread", help="thread id (default: the project's current thread)")
         if session:
+            agent_opt(p)
             p.add_argument("--session", help="agent session id (default: newest transcript of the project)")
             p.add_argument("--transcript", help="path of the session transcript")
 
@@ -55,7 +60,7 @@ def main(argv=None):
     p.add_argument("--auto", action="store_true", help="build only past auto_save_chars (used by the Stop hook)")
     builder_opts(p)
 
-    p = sub.add_parser("resume", help="print (or write) the resume package left by compact")
+    p = sub.add_parser("resume", aliases=["continue"], help="print (or write) the resume package left by compact")
     common(p)
     p.add_argument("--format", choices=["prompt", "file"], default="prompt")
     p.add_argument("--max-chars", type=int, help="above this size, print only intro + state and point to a file")
@@ -75,6 +80,7 @@ def main(argv=None):
     common(p, session=False)
     p.add_argument("session")
     p.add_argument("--transcript")
+    agent_opt(p)
 
     p = sub.add_parser("config", help="show the configuration, or set one key (e.g. config model claude-sonnet-5-5)")
     p.add_argument("key", nargs="?")
@@ -105,13 +111,15 @@ def main(argv=None):
         return 0
     if a.cmd == "save":
         print(ops.checkpoint(a.cwd, a.session, a.transcript, a.force, a.background, a.auto,
-                             None if a.quiet else sys.stdout))
+                             None if a.quiet else sys.stdout, agent=a.agent))
     elif a.cmd == "compact":
-        t, degraded = ops.handoff(a.cwd, a.session, a.transcript, a.timeout, None if a.quiet else sys.stdout)
-        print(f"compaction saved for thread {t['id']}; run /clear to continue from it"
+        t, degraded = ops.handoff(a.cwd, a.session, a.transcript, a.timeout, None if a.quiet else sys.stdout,
+                                  agent=a.agent)
+        next_step = "run /clear" if a.agent == claude_code.AGENT else "run resume --agent codex in the next session"
+        print(f"compaction saved for thread {t['id']}; {next_step} to continue from it"
               + (f" (degraded: {degraded})" if degraded else ""))
-    elif a.cmd == "resume":
-        print(ops.cont(a.cwd, a.thread, a.session, a.transcript, a.format, a.max_chars, not a.no_link))
+    elif a.cmd in ("resume", "continue"):
+        print(ops.cont(a.cwd, a.thread, a.session, a.transcript, a.format, a.max_chars, not a.no_link, agent=a.agent))
     elif a.cmd == "status":
         print(ops.status(a.cwd, a.thread))
     elif a.cmd == "show":
@@ -119,7 +127,7 @@ def main(argv=None):
     elif a.cmd == "threads":
         print(ops.threads(a.cwd))
     elif a.cmd == "link":
-        print(ops.link(a.cwd, a.session, a.transcript, a.thread))
+        print(ops.link(a.cwd, a.session, a.transcript, a.thread, agent=a.agent))
     elif a.cmd == "rebuild":
         from . import store
         tid = a.thread or store.current_thread(a.cwd)

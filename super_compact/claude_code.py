@@ -118,7 +118,7 @@ def entry_turns(e):
     return out
 
 
-def read(path, offset):
+def read(path, offset, normalize=entry_turns):
     """Read complete lines from byte `offset`. Returns (turns, new_offset).
 
     A live transcript may end in a half-written line, so the offset only advances past the last
@@ -140,7 +140,7 @@ def read(path, offset):
         if not isinstance(e, dict):
             continue
         ts = local_ts(e.get("timestamp"))
-        for kind, text, extra in entry_turns(e):
+        for kind, text, extra in normalize(e):
             t = {"ts": ts, "kind": kind, "text": text}
             if extra:
                 t.update({k: v for k, v in extra.items() if v})

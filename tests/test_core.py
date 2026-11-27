@@ -1,4 +1,4 @@
-import json, os, shutil, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -131,6 +131,48 @@ class GraphTest(unittest.TestCase):
 
 
 class FlowTest(Base):
+    def test_codex_continues_claude_thread_and_saves_incrementally(self):
+        self.session()
+        thread, degraded = ops.handoff(self.cwd, "s1", self.tr)
+        self.assertIsNone(degraded)
+        tid = thread["id"]
+        sid = "01a21e61-14c4-7572-b482-d97fe0e15c69"
+        sessions = os.path.join(self.tmp, "sessions")
+        os.makedirs(sessions)
+        rollout = os.path.join(sessions, f"rollout-test-{sid}.jsonl")
+
+        def message(role, text):
+            return {"type": "response_item", "payload": {
+                "type": "message", "role": role, "content": [{"type": "input_text", "text": text}],
+            }}
+
+        write_lines(rollout, [
+            {"type": "session_meta", "payload": {"id": sid, "cwd": self.cwd}},
+            message("developer", "instruções internas"),
+            message("user", "decisão no Codex"),
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "decisão no Codex"}},
+        ])
+
+        def run(*args):
+            env = dict(os.environ, CODEX_THREAD_ID=sid, CODEX_HOME=self.tmp)
+            return subprocess.run(
+                [sys.executable, os.path.join(ROOT, "super-compact.py"), args[0],
+                 "--cwd", self.cwd, "--agent", "codex", *args[1:]],
+                env=env, capture_output=True, text=True, encoding="utf-8", check=True,
+            ).stdout
+
+        self.assertIn(tid, run("continue", "--format", "file", "--no-link"))
+        self.assertIsNone(store.find_session(sid))
+        self.assertIn(tid, run("continue", "--format", "file"))
+        self.assertEqual(tid, store.find_session(sid))
+        run("save", "--force", "--quiet")
+        write_lines(rollout, [message("assistant", "resposta no Codex")])
+        run("save", "--force", "--quiet")
+        session = store.load(tid)["sessions"][-1]
+        self.assertEqual(("codex", os.path.getsize(rollout)), (session["agent"], session["offset"]))
+        self.assertEqual(["decisão no Codex", "resposta no Codex"],
+                         [t["text"] for t in ops.turns(tid) if t["session"] == sid[:8]])
+
     def test_checkpoint_handoff_continue(self):
         self.session(3)
         msg = ops.checkpoint(self.cwd, "s1", self.tr)

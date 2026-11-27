@@ -1,7 +1,9 @@
 """Core operations behind the CLI: ingest, build, render, checkpoint, handoff, continue, status."""
 import json, os, re, subprocess, sys, time
 
-from . import builder, claude_code, graph, store
+from . import builder, claude_code, codex, graph, store
+
+ADAPTERS = {claude_code.AGENT: claude_code, codex.AGENT: codex}
 
 PACK_INTRO = """# super-compact: resume package for thread {tid}
 
@@ -14,10 +16,12 @@ Your previous context was cleared; this package replaces it. Continue the work f
 
 # ---------- thread resolution ----------
 
-def session_args(cwd, session_id=None, transcript=None, prefer=(), exclude=()):
+def session_args(cwd, session_id=None, transcript=None, prefer=(), exclude=(), *, agent=claude_code.AGENT):
     """Which conversation is "this one". With --session it is given. Without it, only a guess that
     cannot be wrong is accepted: another agent working in the same project writes its own transcript
     there, and picking it would mix its turns into this thread."""
+    if agent == codex.AGENT:
+        return codex.locate(cwd, session_id, transcript)
     if session_id:
         return session_id, transcript or claude_code.transcript_for(cwd, session_id)
     cands = [c for c in claude_code.candidates(cwd, store.config()["locate_window"]) if c[0] not in exclude]
@@ -32,25 +36,27 @@ def session_args(cwd, session_id=None, transcript=None, prefer=(), exclude=()):
     raise SystemExit(f"several conversations were active in this project recently; pass --session <id>:\n{lines}")
 
 
-def resolve(cwd, session_id=None, transcript=None, create=True):
+def resolve(cwd, session_id=None, transcript=None, create=True, *, agent=claude_code.AGENT):
     """Thread for this session: the one that already has it; else the project's current thread if a
     handoff is waiting for a successor; else a new thread."""
     cur = store.current_thread(cwd)
     prefer = [x["session_id"] for x in store.load(cur)["sessions"]] if cur else []
-    session_id, transcript = session_args(cwd, session_id, transcript, prefer=prefer)
+    session_id, transcript = session_args(cwd, session_id, transcript, prefer=prefer, agent=agent)
     if not session_id:
         raise SystemExit(f"no Claude Code transcript found for {cwd}; pass --session and --transcript")
     tid = store.find_session(session_id)
     if tid:
         t = store.load(tid)
         s = next(x for x in t["sessions"] if x["session_id"] == session_id)
+        if s["agent"] != agent:
+            raise SystemExit(f"session {session_id} is registered as {s['agent']}")
         if transcript and s.get("transcript_path") != transcript:
-            t = store.update(tid, lambda t: store.add_session(t, claude_code.AGENT, session_id, transcript))
+            t = store.update(tid, lambda t: store.add_session(t, agent, session_id, transcript))
         return t
     if not create:
         return None
-    tid = cur if cur and os.path.exists(store.path(cur, "handoff.pending")) else store.new_thread(cwd)["id"]
-    t = store.update(tid, lambda t: store.add_session(t, claude_code.AGENT, session_id, transcript))
+    tid = cur if agent == claude_code.AGENT and cur and os.path.exists(store.path(cur, "handoff.pending")) else store.new_thread(cwd)["id"]
+    t = store.update(tid, lambda t: store.add_session(t, agent, session_id, transcript))
     store.set_current(cwd, tid)
     return t
 
@@ -71,7 +77,7 @@ def ingest(t):
         if not p or not os.path.exists(p):
             continue
         off0 = 0 if os.path.getsize(p) < s["offset"] else s["offset"]  # file replaced or truncated
-        new, off = claude_code.read(p, off0)
+        new, off = ADAPTERS[s.get("agent", claude_code.AGENT)].read(p, off0)
         for x in new:
             x["id"] = f"T{nxt:04d}"
             x["session"] = s["session_id"][:8]
@@ -211,20 +217,22 @@ def spawn_background(argv):
                          stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **kw)
 
 
-def checkpoint(cwd, session_id=None, transcript=None, force=False, background=False, auto=False, out=None):
+def checkpoint(cwd, session_id=None, transcript=None, force=False, background=False, auto=False, out=None, *, agent=claude_code.AGENT):
     if os.environ.get("SUPER_COMPACT_BUILDER_RUNNING"):
         return "skipped: running inside the builder"
     cfg = store.config()
     if background:
-        session_id, transcript = session_args(cwd, session_id, transcript)
+        session_id, transcript = session_args(cwd, session_id, transcript, agent=agent)
         argv = ["save", "--cwd", cwd, "--quiet"]
+        if agent != claude_code.AGENT:
+            argv += ["--agent", agent]
         argv += ["--session", session_id] if session_id else []
         argv += ["--transcript", transcript] if transcript else []
         argv += ["--force"] if force else []
         argv += ["--auto"] if auto else []
         spawn_background(argv)
         return "save started in background"
-    t = resolve(cwd, session_id, transcript)
+    t = resolve(cwd, session_id, transcript, agent=agent)
     if auto:
         force, cfg = False, dict(cfg, save_min_chars=cfg["auto_save_chars"])
     try:
@@ -328,9 +336,11 @@ def wait_lock_timeout(tid, cfg, out):
     return cfg["lock_timeout"]
 
 
-def handoff(cwd, session_id=None, transcript=None, timeout=None, out=None):
+def handoff(cwd, session_id=None, transcript=None, timeout=None, out=None, *, agent=claude_code.AGENT):
     cfg = store.config()
-    t = resolve(cwd, session_id, transcript)
+    if agent == codex.AGENT:
+        session_id = session_id or os.environ.get("CODEX_THREAD_ID")
+    t = resolve(cwd, session_id, transcript, agent=agent)
     tid = t["id"]
     degraded = None
     state = None
@@ -397,11 +407,15 @@ def package(tid):
     return intro, state, f"## Index\n{index}\n", tail, paths + "\n"
 
 
-def cont(cwd, thread=None, session_id=None, transcript=None, fmt="prompt", max_chars=None, link=True):
+def cont(cwd, thread=None, session_id=None, transcript=None, fmt="prompt", max_chars=None, link=True, *, agent=claude_code.AGENT):
+    if agent == codex.AGENT and link:
+        session_id, transcript = session_args(cwd, session_id, transcript, agent=agent)
     tid = thread or (store.find_session(session_id) if session_id else None) or store.current_thread(cwd)
     if not tid:
         raise SystemExit("no super-compact thread for this project (run checkpoint or handoff first)")
-    if link:
+    if link and agent == codex.AGENT:
+        link_session(cwd, session_id, transcript, tid, agent=agent)
+    elif link:
         pending = store.path(tid, "handoff.pending")
         hp = store.read_json(pending)
         if hp:
@@ -521,17 +535,25 @@ def threads(cwd):
     return "\n".join(out) or "no threads"
 
 
-def link(cwd, session_id, transcript=None, thread=None):
+def link_session(cwd, session_id, transcript=None, thread=None, *, agent=claude_code.AGENT):
     tid = thread or store.current_thread(cwd)
     if not tid:
         raise SystemExit("no thread to link to (pass --thread)")
+    session_id, transcript = session_args(cwd, session_id, transcript, agent=agent)
     other = store.find_session(session_id)
     if other and other != tid:
         raise SystemExit(f"session {session_id} already belongs to thread {other}")
-    _, transcript = session_args(cwd, session_id, transcript)
-    store.update(tid, lambda t: store.add_session(t, claude_code.AGENT, session_id, transcript))
+    def attach(t):
+        if any(s["session_id"] == session_id and s["agent"] != agent for s in t["sessions"]):
+            raise SystemExit(f"session {session_id} is registered under another agent")
+        store.add_session(t, agent, session_id, transcript)
+
+    store.update(tid, attach)
     store.set_current(cwd, tid)
     return f"session {session_id} linked to thread {tid}"
+
+
+link = link_session
 
 
 def rebuild(tid):
