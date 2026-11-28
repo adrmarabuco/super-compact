@@ -2,18 +2,23 @@
   "name": "super-compact",
   "version": "0.1.0",
   "description": "Replaces native compaction with an incremental context graph: /super-compact:compact before /clear, resume package injected after it.",
+  "types": "./types/index.d.ts",
   "userConfig": {
     "auto_save": {
       "type": "boolean",
       "title": "Save automatically",
-      "description": "After each turn, record the conversation in the background (calls the builder model about every 60k characters). Turn off to save only with /super-compact:save or /super-compact:compact.",
-      "default": true
+      "description": "After each turn, record the conversation in the background (calls the builder model about every 60k characters). Turn off to save only with /super-compact:save or /super-compact:compact. Default: on. Leave unset to use ~/.super-compact/config.json (/super-compact:config)."
     },
     "model": {
       "type": "string",
       "title": "Writer model",
-      "description": "Cheap Claude model that writes the conversation graph through claude -p (your Anthropic quota), never the main agent. Any model id claude -p accepts; if it is refused, the active model writes and super-compact says so.",
-      "default": "claude-haiku-5-5"
+      "description": "Cheap Claude model that writes the conversation graph through claude -p (your Anthropic quota), never the main agent. Any model id claude -p accepts; if it is refused, the active model writes and super-compact says so. Default: claude-haiku-5-5. Leave empty to use config.json (/super-compact:config)."
+    },
+    "status_line": {
+      "type": "string",
+      "title": "Status line items",
+      "description": "What the sc: status line shows, in order: model (who writes the graph), unsaved-tokens, unsaved-messages, next-save, step, eta. States (writing, up to date, ready for /clear, resumed) and the fallback warning always show. Default: all six. Leave empty to use config.json (/super-compact:config).",
+      "multiple": true
     }
   }
 }

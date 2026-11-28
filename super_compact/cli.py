@@ -68,6 +68,8 @@ def main(argv=None):
 
     p = sub.add_parser("status", help="active thread, what is saved, running save, pending compaction")
     common(p, session=False)
+    p.add_argument("--session", help="with --json: the status the status bar reads for this session")
+    p.add_argument("--json", action="store_true", help="print the per-session status file (and refresh it)")
 
     p = sub.add_parser("show", help="print one node")
     common(p, session=False)
@@ -86,6 +88,8 @@ def main(argv=None):
     p = sub.add_parser("config", help="show the configuration, or set one key (e.g. config model claude-sonnet-5-5)")
     p.add_argument("key", nargs="?")
     p.add_argument("value", nargs="?")
+    p.add_argument("--reset", action="store_true", help="remove the key from config.json (back to the default)")
+    p.add_argument("--json", action="store_true", help="machine-readable dump of the user-facing settings")
 
     p = sub.add_parser("hook", help="entry point for agent hooks (reads the hook JSON on stdin)")
     p.add_argument("event", choices=["session-start", "stop"])
@@ -100,15 +104,33 @@ def main(argv=None):
         return hook(a.event)
     if a.cmd == "config":
         from . import builder, store
-        if a.key and a.value is not None:
+        if a.reset:
+            if not a.key or a.value is not None:
+                raise SystemExit("usage: config --reset <key>")
+            store.reset_config(a.key)
+        elif a.key and a.value is not None:
             store.set_config(a.key, a.value)
         cfg = store.config()
-        if a.key and a.value is None:
-            print(json.dumps(cfg.get(a.key), ensure_ascii=False))
+        if a.json:
+            print(json.dumps(store.user_settings(), ensure_ascii=False, indent=2))
+        elif a.key:
+            key = store.ALIASES.get(a.key, a.key)
+            if key not in cfg:
+                raise SystemExit(f"unknown config key {a.key!r}; known: {', '.join(store.DEFAULT_CONFIG)}")
+            print(json.dumps(cfg[key], ensure_ascii=False))
         else:
+            print("settings (change with: config <key> <value>; undo with: config --reset <key>)")
+            for s in store.user_settings():
+                print(f"{s['key']:16} {json.dumps(s['value'], ensure_ascii=False)}   [{s['source']}]")
+                print(f"{'':16} {s['description']}; accepted: {s['accepted']}")
+            print("\nadvanced")
             for k, v in cfg.items():
-                print(f"{k:22} {json.dumps(v, ensure_ascii=False)}")
-            print(f"{'(builder command)':22} {' '.join(x or chr(34) * 2 for x in builder.command(cfg))}")
+                if k not in store.USER_SETTINGS:
+                    print(f"{k:22} {json.dumps(v, ensure_ascii=False)}")
+            for agent in builder.AGENT_CLI:
+                c = builder.for_agent(cfg, agent)
+                argv = builder.command(c, builder.writer(c)["model"], "-")
+                print(f"{'(builder: ' + agent + ')':22} {' '.join(x or chr(34) * 2 for x in argv)}")
         return 0
     if a.cmd == "save":
         print(ops.checkpoint(a.cwd, a.session, a.transcript, a.force, a.background, a.auto,
@@ -121,6 +143,14 @@ def main(argv=None):
               + (f" (degraded: {degraded})" if degraded else ""))
     elif a.cmd in ("resume", "continue"):
         print(ops.cont(a.cwd, a.thread, a.session, a.transcript, a.format, a.max_chars, not a.no_link, agent=a.agent))
+    elif a.cmd == "status" and a.json:
+        from . import statusfile, store
+        tid = a.thread or (store.find_session(a.session) if a.session else None) or store.current_thread(a.cwd)
+        if not tid:
+            raise SystemExit("no thread for this session or project")
+        data = statusfile.compute(tid)
+        statusfile.publish(tid)
+        print(json.dumps(data.get(a.session) if a.session else data, ensure_ascii=False, indent=2))
     elif a.cmd == "status":
         print(ops.status(a.cwd, a.thread))
     elif a.cmd == "show":

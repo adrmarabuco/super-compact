@@ -1,20 +1,31 @@
 {
-  "description": "super-compact: record the conversation in background after each turn; inject the resume package after /super-compact:compact + /clear",
+  "description": "super-compact: record the conversation after each turn, inject the resume package after compact + /clear, and draw the sc: status line",
   "hooks": {
     "SessionStart": [
       {
         "matcher": "clear|compact",
         "hooks": [
-          {"type": "command", "command": "python \"${CLAUDE_PLUGIN_ROOT}/super-compact.py\" hook session-start", "timeout": 60}
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PLUGIN_ROOT}/super-compact.py\" hook session-start",
+            "timeout": 60
+          }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          {"type": "command", "command": "python \"${CLAUDE_PLUGIN_ROOT}/super-compact.py\" hook stop", "timeout": 30}
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PLUGIN_ROOT}/super-compact.py\" hook stop",
+            "timeout": 30
+          }
         ]
       }
     ]
-  }
+  },
+  "modules": [
+    "./index.ts"
+  ]
 }

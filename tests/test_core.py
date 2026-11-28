@@ -381,25 +381,83 @@ class FlowTest(Base):
         with self.assertRaises(SystemExit):
             store.set_config("modle", "x")
 
-    def test_auto_save_setting_turns_the_stop_hook_off(self):
-        calls = []
-        orig = ops.spawn_background
-        ops.spawn_background = calls.append
-        payload = {"session_id": "s1", "transcript_path": self.tr, "cwd": self.cwd}
+    def test_auto_save_off_reads_turns_but_never_calls_the_writer(self):
+        store.write_json(os.path.join(store.home(), "config.json"), {"auto_save_chars": 0})
+        self.session(3)
+        log = os.path.join(self.tmp, "builder.log")
+        os.environ["FAKE_BUILDER_LOG"] = log
         try:
             store.set_config("auto_save", "false")
-            ops.stop(payload)
-            self.assertEqual(calls, [])
+            msg = ops.checkpoint(self.cwd, "s1", self.tr, auto=True)  # what the Stop hook runs
+            self.assertIn("auto_save off", msg)
+            self.assertFalse(os.path.exists(log))  # no writer call
+            tid = store.current_thread(self.cwd)
+            self.assertEqual(store.load(tid)["next_turn"], 13)  # turns were read for the status bar
             os.environ["CLAUDE_PLUGIN_OPTION_AUTO_SAVE"] = "true"  # plugin setting wins over config.json
-            ops.stop(payload)
-            self.assertEqual(len(calls), 1)
-            os.environ["CLAUDE_PLUGIN_OPTION_AUTO_SAVE"] = "false"
-            store.set_config("auto_save", "true")
-            ops.stop(payload)
-            self.assertEqual(len(calls), 1)
+            self.assertIn("built up to", ops.checkpoint(self.cwd, "s1", self.tr, auto=True))
+            self.assertTrue(os.path.exists(log))
         finally:
-            ops.spawn_background = orig
             os.environ.pop("CLAUDE_PLUGIN_OPTION_AUTO_SAVE", None)
+            os.environ.pop("FAKE_BUILDER_LOG", None)
+
+    def test_status_file_for_the_bar(self):
+        from super_compact import statusfile
+        self.session(3)
+        ops.checkpoint(self.cwd, "s1", self.tr, auto=True)  # below auto_save_chars: read only
+        data = store.read_json(statusfile.path("s1"))
+        self.assertEqual(data["unsaved"]["messages"], 6)  # user + assistant only, no tool calls/results
+        self.assertGreater(data["unsaved"]["tokens"], 0)
+        self.assertAlmostEqual(data["next_save"], data["unsaved"]["chars"] / 60000, places=2)
+        self.assertEqual(data["status_line"], list(store.STATUS_ITEMS))
+        self.assertIsNone(data["building"])
+        ops.checkpoint(self.cwd, "s1", self.tr, force=True)
+        data = store.read_json(statusfile.path("s1"))
+        self.assertEqual(data["unsaved"], {"chars": 0, "tokens": 0, "messages": 0})
+        ops.handoff(self.cwd, "s1", self.tr)
+        self.assertEqual(store.read_json(statusfile.path("s1"))["pending"], {"degraded": False})
+
+    def test_compact_warn_setting(self):
+        self.assertEqual(store.config()["compact_warn"], 85)
+        for given, want in (("90", 90), ("50", 50), ("99", 99), ("95%", 95), ("off", 0), ("0", 0)):
+            store.set_config("compact_warn", given)
+            self.assertEqual(store.config()["compact_warn"], want)
+        for bad in ("49", "100", "abc", "", "12.5"):
+            with self.assertRaises(SystemExit, msg=bad):
+                store.set_config("compact_warn", bad)
+        self.assertEqual(store.config()["compact_warn"], 0)  # a refused value changes nothing
+        self.assertIn("compact_warn", [s["key"] for s in store.user_settings()])
+
+    def test_last_save_in_the_status_file(self):
+        from super_compact import statusfile
+        self.session(3)
+        ops.checkpoint(self.cwd, "s1", self.tr, auto=True)
+        data = store.read_json(statusfile.path("s1"))
+        self.assertIsNone(data["last_save"])
+        self.assertEqual(data["compact_warn"], 85)
+        os.environ["FAKE_BUILDER_MODE"] = "fail"
+        ops.checkpoint(self.cwd, "s1", self.tr, force=True)
+        ls = store.read_json(statusfile.path("s1"))["last_save"]
+        self.assertFalse(ls["ok"])
+        self.assertTrue(0 < len(ls["error"]) <= 80 and "\n" not in ls["error"])
+        self.assertGreater(ls["at"], 0)
+        os.environ["FAKE_BUILDER_MODE"] = "ok"
+        ops.checkpoint(self.cwd, "s1", self.tr, force=True)
+        ls = store.read_json(statusfile.path("s1"))["last_save"]
+        self.assertTrue(ls["ok"])
+        self.assertNotIn("error", ls)
+        os.environ["FAKE_BUILDER_MODE"] = "fail"  # a degraded compaction counts as failed
+        self.session(1)
+        ops.handoff(self.cwd, "s1", self.tr)
+        self.assertFalse(store.read_json(statusfile.path("s1"))["last_save"]["ok"])
+
+    def test_status_line_plugin_option(self):
+        os.environ["CLAUDE_PLUGIN_OPTION_STATUS_LINE"] = '["unsaved-tokens", "model"]'
+        try:
+            self.assertEqual(store.config()["status_line"], ["unsaved-tokens", "model"])
+            os.environ["CLAUDE_PLUGIN_OPTION_STATUS_LINE"] = "model, next-save"
+            self.assertEqual(store.config()["status_line"], ["model", "next-save"])
+        finally:
+            os.environ.pop("CLAUDE_PLUGIN_OPTION_STATUS_LINE", None)
 
     def test_plugin_model_option_and_placeholder(self):
         os.environ["CLAUDE_PLUGIN_OPTION_MODEL"] = "${user_config.model}"  # unsubstituted: ignored
@@ -410,6 +468,124 @@ class FlowTest(Base):
             self.assertEqual(store.config()["codex_model"], "gpt-6-luna")  # the plugin setting is Claude Code's
         finally:
             os.environ.pop("CLAUDE_PLUGIN_OPTION_MODEL", None)
+
+    def test_user_settings_validation(self):
+        cfgp = os.path.join(store.home(), "config.json")
+        for raw, want in (("60000", 60000), ("60k", 60000), ("5K", 5000), ("500k", 500000), ("7.5k", 7500)):
+            store.set_config("auto_save_chars", raw)
+            self.assertEqual(store.config()["auto_save_chars"], want)
+        for bad in ("1.5k", "4999", "501k", "abc", "", "nan", "-60k", "k"):
+            with self.assertRaises(SystemExit, msg=bad):
+                store.set_config("auto_save_chars", bad)
+        self.assertEqual(store.config()["auto_save_chars"], 7500)  # a refused value changes nothing
+        for raw, want in (("on", True), ("off", False), ("TRUE", True), ("no", False), ("1", True), ("0", False),
+                          ("yes", True), ("false", False)):
+            store.set_config("auto_save", raw)
+            self.assertIs(store.config()["auto_save"], want)
+        for bad in ("maybe", "", "2"):
+            with self.assertRaises(SystemExit):
+                store.set_config("auto_save", bad)
+        store.set_config("codex_model", "gpt-x")
+        store.set_config("claude_model", " claude-sonnet-5-5 ")
+        self.assertEqual((store.config()["codex_model"], store.config()["claude_model"]), ("gpt-x", "claude-sonnet-5-5"))
+        for key in ("claude_model", "codex_model", "model"):
+            for bad in ("", "   "):
+                with self.assertRaises(SystemExit):
+                    store.set_config(key, bad)
+        store.set_config("status_line", "unsaved-tokens, model")  # order kept
+        self.assertEqual(store.config()["status_line"], ["unsaved-tokens", "model"])
+        store.set_config("status_line", '["eta","step"]')
+        self.assertEqual(store.config()["status_line"], ["eta", "step"])
+        store.set_config("status_line", "next-save eta")
+        self.assertEqual(store.config()["status_line"], ["next-save", "eta"])
+        store.set_config("status_line", "[]")
+        self.assertEqual(store.config()["status_line"], [])
+        store.set_config("status_line", "")
+        self.assertEqual(store.config()["status_line"], [])
+        for bad in ("model, bogus", "model model", '["eta", "eta"]'):
+            with self.assertRaises(SystemExit) as cm:
+                store.set_config("status_line", bad)
+            self.assertTrue(str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:
+            store.set_config("status_line", "bogus")
+        self.assertIn("accepted: model, unsaved-tokens", str(cm.exception))
+        self.assertEqual(store.config()["status_line"], [])
+        store.set_config("segment_chars", "1000")  # advanced keys: JSON-parsed, unvalidated
+        self.assertEqual(store.read_json(cfgp)["segment_chars"], 1000)
+
+    def test_config_reset_and_sources(self):
+        self.assertEqual(store.source("auto_save_chars"), "default")
+        store.set_config("auto_save_chars", "30k")
+        store.set_config("model", "claude-sonnet-5-5")
+        self.assertEqual(store.source("auto_save_chars"), "config.json")
+        self.assertEqual(store.source("claude_model"), "config.json")
+        store.reset_config("auto_save_chars")
+        store.reset_config("model")  # alias
+        self.assertEqual(store.config()["auto_save_chars"], 60000)
+        self.assertEqual(store.config()["claude_model"], "claude-haiku-5-5")
+        self.assertEqual(store.source("auto_save_chars"), "default")
+        self.assertNotIn("claude_model", store.read_json(os.path.join(store.home(), "config.json")))
+        with self.assertRaises(SystemExit):
+            store.reset_config("nope")
+
+    def test_config_json_and_cli(self):
+        from super_compact import cli
+        import contextlib, io
+
+        def run(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.main(["config", *args])
+            return out.getvalue()
+        data = json.loads(run("--json"))
+        self.assertEqual([d["key"] for d in data], list(store.USER_SETTINGS))
+        for d in data:
+            self.assertEqual(set(d), {"key", "value", "source", "description", "accepted"})
+            self.assertEqual(d["source"], "default")
+        self.assertIn("60k", [d for d in data if d["key"] == "auto_save_chars"][0]["accepted"])
+        self.assertEqual(run("auto_save_chars", "45k").strip(), "45000")
+        self.assertEqual(run("auto_save_chars").strip(), "45000")
+        text = run()
+        self.assertLess(text.index("auto_save_chars"), text.index("advanced"))
+        self.assertIn("[config.json]", text)
+        self.assertIn("(builder: claude-code)", text)
+        run("--reset", "auto_save_chars")
+        self.assertEqual(run("auto_save_chars").strip(), "60000")
+        with self.assertRaises(SystemExit):
+            run("--reset")
+        os.environ["CLAUDE_PLUGIN_OPTION_AUTO_SAVE"] = "false"
+        try:
+            self.assertEqual([d["source"] for d in json.loads(run("--json")) if d["key"] == "auto_save"], ["plugin option"])
+        finally:
+            os.environ.pop("CLAUDE_PLUGIN_OPTION_AUTO_SAVE", None)
+
+    def test_plugin_option_only_wins_when_set(self):
+        store.set_config("claude_model", "claude-sonnet-5-5")
+        store.set_config("auto_save", "off")
+        store.set_config("status_line", "model")
+        env = {k: os.environ.pop(k, None) for k in ("CLAUDE_PLUGIN_OPTION_MODEL", "CLAUDE_PLUGIN_OPTION_AUTO_SAVE",
+                                                    "CLAUDE_PLUGIN_OPTION_STATUS_LINE")}
+        try:
+            for v in ("", "  ", "${user_config.model}"):  # unset-like values never override config.json
+                os.environ["CLAUDE_PLUGIN_OPTION_MODEL"] = v
+                os.environ["CLAUDE_PLUGIN_OPTION_AUTO_SAVE"] = v
+                os.environ["CLAUDE_PLUGIN_OPTION_STATUS_LINE"] = v
+                cfg = store.config()
+                self.assertEqual((cfg["claude_model"], cfg["auto_save"], cfg["status_line"]),
+                                 ("claude-sonnet-5-5", False, ["model"]))
+            os.environ["CLAUDE_PLUGIN_OPTION_MODEL"] = "claude-opus-x"
+            os.environ["CLAUDE_PLUGIN_OPTION_AUTO_SAVE"] = "true"
+            cfg = store.config()
+            self.assertEqual((cfg["claude_model"], cfg["auto_save"]), ("claude-opus-x", True))
+            self.assertEqual(cfg["status_line"], ["model"])
+        finally:
+            for k, v in env.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+        manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
+        for opt in manifest["userConfig"].values():
+            self.assertNotIn("default", opt)
 
     def fake_cli(self, seen):
         from super_compact import builder
@@ -638,6 +814,10 @@ class PluginTest(unittest.TestCase):
             self.assertIn("${CLAUDE_PLUGIN_ROOT}/super-compact.py", text)
             self.assertNotIn("handoff", text)
             self.assertIn("disable-model-invocation: true", text)
+        # /super-compact-config is a command of the hooks module (a pane), so no skill may take its name
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "skills", "config")))
+        self.assertEqual(json.loads(read(os.path.join(ROOT, "hooks", "hooks.json")))["modules"], ["./index.ts"])
+        self.assertEqual(json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))["types"], "./types/index.d.ts")
 
 
 class ShimTest(unittest.TestCase):

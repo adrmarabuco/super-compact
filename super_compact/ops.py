@@ -1,7 +1,7 @@
 """Core operations behind the CLI: ingest, build, render, checkpoint, handoff, continue, status."""
 import json, os, re, subprocess, sys, time
 
-from . import builder, claude_code, codex, graph, store
+from . import builder, claude_code, codex, graph, statusfile, store
 
 ADAPTERS = {claude_code.AGENT: claude_code, codex.AGENT: codex}
 
@@ -94,7 +94,9 @@ def ingest(t):
             if x["session_id"] in offsets:
                 x["offset"] = offsets[x["session_id"]]
         t["next_turn"] = nxt
-    return store.update(t["id"], apply), added
+    t = store.update(t["id"], apply)
+    statusfile.publish(t["id"])
+    return t, added
 
 
 def unbuilt(t):
@@ -141,9 +143,11 @@ def say(msg, out):
 
 def set_progress(tid, **kw):
     if kw:
-        store.write_json(store.path(tid, "progress.json"), {"pid": os.getpid(), "updated": store.now(), **kw})
+        store.write_json(store.path(tid, "progress.json"),
+                         {"pid": os.getpid(), "updated": store.now(), "started_epoch": time.time(), **kw})
     elif os.path.exists(store.path(tid, "progress.json")):
         os.remove(store.path(tid, "progress.json"))
+    statusfile.publish(tid)
 
 
 def build(t, cfg, want_state=False, timeout=None, out=None):
@@ -219,6 +223,20 @@ def spawn_background(argv):
                          stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **kw)
 
 
+def save_outcome(error):
+    """What the status bar needs of the last build attempt: ok, or a short first-line reason."""
+    if error is None:
+        return {"ok": True, "at": time.time()}
+    lines = str(error).strip().splitlines()
+    return {"ok": False, "error": (lines[0] if lines else "unknown error")[:80], "at": time.time()}
+
+
+def record_save(tid, error):
+    """Stores the outcome of a save in thread.json and refreshes the status files."""
+    store.update(tid, lambda t: t.__setitem__("last_save", save_outcome(error)))
+    statusfile.publish(tid)
+
+
 def checkpoint(cwd, session_id=None, transcript=None, force=False, background=False, auto=False, out=None, *, agent=claude_code.AGENT):
     if os.environ.get("SUPER_COMPACT_BUILDER_RUNNING"):
         return "skipped: running inside the builder"
@@ -241,6 +259,8 @@ def checkpoint(cwd, session_id=None, transcript=None, force=False, background=Fa
     try:
         with store.lock(t["id"], timeout=0):
             t, n = ingest(t)
+            if auto and not cfg["auto_save"]:
+                return f"thread {t['id']}: {n} turns ingested (auto_save off: nothing written)"
             pending = unbuilt(t)
             size = len(graph.fmt_turns(pending)) if pending else 0
             if not pending:
@@ -251,8 +271,10 @@ def checkpoint(cwd, session_id=None, transcript=None, force=False, background=Fa
             try:
                 build(t, cfg, out=out)
             except builder.BuilderError as e:
+                record_save(t["id"], str(e))
                 render(t["id"])
                 return f"thread {t['id']}: {n} turns ingested; build failed, turns kept for the next run: {e}"
+            record_save(t["id"], None)
             t = store.load(t["id"])
             nodes = render(t["id"])
             return f"thread {t['id']}: {n} turns ingested, built up to T{t['built_upto']:04d}, {len(nodes)} nodes"
@@ -385,10 +407,12 @@ def write_handoff(t, ts, state, degraded, cfg, session_id):
         if ts:
             t["last_handoff_turn"] = graph.tid_num(ts[-1])
         t["last_handoff"] = store.now()
+        t["last_save"] = save_outcome(degraded)
     t = store.update(tid, apply)
     store.write_json(store.path(tid, "handoff.pending"),
                      {"thread": tid, "session_id": session_id or (t["sessions"][-1]["session_id"] if t["sessions"] else None),
                       "ts": store.now(), "degraded": degraded})
+    statusfile.publish(tid, ts)
 
 
 # ---------- continue ----------
@@ -468,15 +492,19 @@ def session_start(payload):
     if len(pack) > cfg["inject_chars"]:  # even intro + state is too big: keep only the pointer
         p = store.path(tid, "continue.md")
         pack = (pack[:cfg["inject_chars"] - 400] + f"\n…[truncated]\n\n## Read this first\nThe full package is in `{p}`. Read it before doing anything else.\n")
+
+    def injected(t):
+        t["last_injected"] = {"session": sid, "ts": store.now(), "chars": len(pack)}
+    store.update(tid, injected)
+    statusfile.publish(tid)
     return pack
 
 
 def stop(payload):
-    """Stop hook: after each turn, start a background save that builds only once `auto_save_chars`
-    are unsaved, so a later compact has little left to do. Off when the auto_save setting is false."""
+    """Stop hook: after each turn, start a background save. It always reads the new turns (so the
+    status bar knows what is unsaved) and calls the writer only once `auto_save_chars` are unsaved
+    and the auto_save setting is on."""
     if os.environ.get("SUPER_COMPACT_BUILDER_RUNNING") or not payload.get("session_id"):
-        return
-    if not store.config()["auto_save"]:
         return
     checkpoint(payload.get("cwd") or os.getcwd(), payload["session_id"], payload.get("transcript_path"),
                background=True, auto=True)
