@@ -73,3 +73,12 @@ def publish(tid, turns=None):
                               f"--- {store.now()} statusfile.publish({tid}): {e!r}\n")
         except OSError:
             pass
+
+
+def publish_all():
+    """Refresh the status file of every session that has one (after a settings change)."""
+    root = os.path.join(store.home(), "sessions")
+    have = {n[:-5] for n in os.listdir(root) if n.endswith(".json") and not n.endswith(".bar.json")} if os.path.isdir(root) else set()
+    for tid in store.all_threads():
+        if any(s["session_id"] in have for s in store.load(tid)["sessions"]):
+            publish(tid)

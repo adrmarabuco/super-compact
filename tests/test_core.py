@@ -450,6 +450,16 @@ class FlowTest(Base):
         ops.handoff(self.cwd, "s1", self.tr)
         self.assertFalse(store.read_json(statusfile.path("s1"))["last_save"]["ok"])
 
+    def test_config_change_refreshes_the_status_files(self):
+        from super_compact import cli, statusfile
+        self.session(2)
+        ops.checkpoint(self.cwd, "s1", self.tr, auto=True)
+        self.assertEqual(store.read_json(statusfile.path("s1"))["status_line"], list(store.STATUS_ITEMS))
+        cli.main(["config", "status_line", "model,unsaved-tokens"])
+        self.assertEqual(store.read_json(statusfile.path("s1"))["status_line"], ["model", "unsaved-tokens"])
+        cli.main(["config", "--reset", "status_line"])
+        self.assertEqual(store.read_json(statusfile.path("s1"))["status_line"], list(store.STATUS_ITEMS))
+
     def test_status_line_plugin_option(self):
         os.environ["CLAUDE_PLUGIN_OPTION_STATUS_LINE"] = '["unsaved-tokens", "model"]'
         try:

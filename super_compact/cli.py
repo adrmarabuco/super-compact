@@ -103,13 +103,15 @@ def main(argv=None):
     if a.cmd == "hook":
         return hook(a.event)
     if a.cmd == "config":
-        from . import builder, store
+        from . import builder, statusfile, store
         if a.reset:
             if not a.key or a.value is not None:
                 raise SystemExit("usage: config --reset <key>")
             store.reset_config(a.key)
+            statusfile.publish_all()  # the status bar reads the settings from the status files
         elif a.key and a.value is not None:
             store.set_config(a.key, a.value)
+            statusfile.publish_all()
         cfg = store.config()
         if a.json:
             print(json.dumps(store.user_settings(), ensure_ascii=False, indent=2))
