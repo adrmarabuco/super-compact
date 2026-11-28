@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .claude-plugin/types/
+DESIGN.md
+CLAUDE.md
+AGENTS.md
+docs/
