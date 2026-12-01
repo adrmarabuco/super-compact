@@ -1,6 +1,6 @@
 {
   "name": "super-compact",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Replaces native compaction with an incremental context graph: /super-compact:compact before /clear, resume package injected after it.",
   "types": "./types/index.d.ts",
   "userConfig": {

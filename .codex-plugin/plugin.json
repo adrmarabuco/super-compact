@@ -1,6 +1,6 @@
 {
   "name": "super-compact",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Compact Codex conversations and resume shared super-compact threads.",
   "skills": "./codex-skills/"
 }
