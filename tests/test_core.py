@@ -264,6 +264,50 @@ class FlowTest(Base):
         self.assertIn("Read this first", out)
         self.assertIn("## Index", read(store.path(tid, "continue.md")))
 
+    def test_resume_uses_save_after_compact(self):
+        self.session(1)
+        thread, _ = ops.handoff(self.cwd, "s1", self.tr)
+        tid = thread["id"]
+        write_lines(self.tr, [user("Start task B"), user("$super-compact-resume")])
+        ops.checkpoint(self.cwd, "s1", self.tr, force=True)
+        ops.rebuild(tid)
+        short = ops.cont(self.cwd, fmt="file", link=False)
+        for pack in (short, read(store.path(tid, "continue.md")), ops.cont(self.cwd, link=False),
+                     ops.session_start({"source": "clear", "cwd": self.cwd, "session_id": "s2"})):
+            self.assertIn("Start task B", pack)
+            self.assertIn("T1 [done]", pack)
+            self.assertIn("T2 [open]", pack)
+        self.assertNotIn("Historical snapshot", short)
+        self.assertIn("Historical snapshot", read(store.path(tid, "continue.md")))
+
+    def test_picker_and_resume_without_compact(self):
+        write_lines(self.tr, [user("First project task"), user("Investigate the parser")])
+        store.write_json(os.path.join(store.home(), "config.json"), {"save_min_chars": 5000})
+        ops.checkpoint(self.cwd, "s1", self.tr)
+        tid = store.current_thread(self.cwd)
+        other = store.new_thread(self.cwd)["id"]
+        store.new_thread(self.tmp)
+        listing = ops.threads(self.cwd, project_only=True, picker=True)
+        self.assertIn("1. [active] Untitled thread", listing)
+        self.assertIn("2. First project task", listing)
+        self.assertIn("Investigate the parser", listing)
+        self.assertIn(other, listing)
+        self.assertNotIn("3. ", listing)
+        self.assertIn("T0001 through T0002 await processing", ops.cont(self.cwd, thread=tid, link=False))
+
+    def test_legacy_state_and_busy_resume(self):
+        self.session(1)
+        thread, _ = ops.handoff(self.cwd, "s1", self.tr)
+        tid = thread["id"]
+        store.update(tid, lambda t: t.pop("last_handoff_seq"))
+        store.write_json(os.path.join(store.home(), "config.json"), {"lock_timeout": 0})
+        with store.lock(tid, timeout=0):
+            with self.assertRaisesRegex(SystemExit, "being updated"):
+                ops.cont(self.cwd, session_id="s2")
+            self.assertTrue(os.path.exists(store.path(tid, "handoff.pending")))
+            self.assertIsNone(store.find_session("s2"))
+        self.assertIn("Historical snapshot", ops.cont(self.cwd, link=False))
+
     def test_rebuild_is_deterministic(self):
         self.session(2)
         ops.checkpoint(self.cwd, "s1", self.tr)

@@ -7,7 +7,7 @@ ADAPTERS = {claude_code.AGENT: claude_code, codex.AGENT: codex}
 
 PACK_INTRO = """# super-compact: resume package for thread {tid}
 
-Your previous context was cleared; this package replaces it. Continue the work from the state block below: carry on with the current task, do not redo finished work, and respect the active constraints.
+Your previous context was cleared; this package replaces it. Use the latest recorded progress below: carry on with the current task, do not redo finished work, and respect the active constraints.
 
 - The index lists one node per line (goal, decision, task, dead end, open question). Each node's detail is in `{nodes}/<id>.md`: open only the ones you need.
 - Turn ids such as T0123 refer to `{turns}`. For anything the index does not cover, Grep that file; the raw transcripts are listed at the end.
@@ -289,9 +289,10 @@ HANDOFF_CALL = re.compile(r"super[-_]compact(\.py)?\"?\s+(compact|handoff)\b|/su
 
 def is_handoff_request(ts, i):
     """User turn i only asks for the handoff: a /super-compact command, or its next tool call runs it."""
-    if ts[i]["text"].startswith("/super-compact:"):
+    if re.match(r"^(?:/super-compact:|\$super-compact-(?:resume|compact)\b)", ts[i]["text"].lstrip()):
         return True
-    for x in ts[i + 1:]:
+    for j in range(i + 1, len(ts)):
+        x = ts[j]
         if x["kind"] == "user":
             return False
         if x["kind"] == "tool":
@@ -389,10 +390,7 @@ def handoff(cwd, session_id=None, transcript=None, timeout=None, out=None, *, ag
             render(tid)
             write_handoff(t, ts, state, degraded, cfg, session_id)
     except store.LockTimeout:
-        degraded = "another save held the lock; nothing new was read"
-        t = store.load(tid)
-        render(tid)
-        write_handoff(t, turns(tid), None, degraded, cfg, session_id)
+        raise SystemExit("Thread is being updated. Retry compact once the save finishes.")
     return t, degraded
 
 
@@ -406,6 +404,7 @@ def write_handoff(t, ts, state, degraded, cfg, session_id):
     def apply(t):
         if ts:
             t["last_handoff_turn"] = graph.tid_num(ts[-1])
+        t["last_handoff_seq"] = t["seq"]
         t["last_handoff"] = store.now()
         t["last_save"] = save_outcome(degraded)
     t = store.update(tid, apply)
@@ -427,9 +426,33 @@ def read_text(p):
 def package(tid):
     t = store.load(tid)
     intro = PACK_INTRO.format(tid=tid, nodes=store.path(tid, "nodes"), turns=store.path(tid, "turns.md"))
-    state = read_text(store.path(tid, "state.md")) or "## State\n(no handoff recorded yet: read the tail)\n"
-    index = read_text(store.path(tid, "index.md")).strip() or "(empty)"
-    tail = read_text(store.path(tid, "tail.md"))
+    state = read_text(store.path(tid, "state.md"))
+    history = events(tid)
+    nodes = graph.apply_deltas(history)
+    ts = turns(tid)
+    index = graph.index_md(nodes) or "(empty)"
+    seq = t.get("last_handoff_seq")
+    latest = graph.tid_num(ts[-1]) if ts else 0
+    current = state and seq == t["seq"] and latest == t.get("last_handoff_turn", 0)
+    if not current:
+        request = last_user(ts)
+        lines = ["## Latest recorded progress"]
+        if request:
+            lines.append(f"Last user request ({request['id']}): {preview(request['text'], 1000)}")
+        changed = {item["id"] for event in history if seq is None or event["seq"] > seq
+                   for item in event["nodes"] + event["status_updates"]}
+        for node in nodes:
+            if node["id"] in changed:
+                lines.append(f"- {node['id']} [{node['status']}] {node['title']}")
+        lines.append(f"Graph through T{t['built_upto']:04d}.")
+        if latest > t["built_upto"]:
+            lines.append(f"Turns T{t['built_upto'] + 1:04d} through T{latest:04d} await processing.")
+        if state:
+            lines.extend(["", "## Historical snapshot (later progress above takes precedence)", state])
+        state = "\n".join(lines)
+    cfg = store.config()
+    limit = cfg["degraded_tail_chars"] if latest > t["built_upto"] else cfg["tail_chars"]
+    tail = "## Last turns recorded\n" + graph.fmt_turns(tail_turns(ts, limit))
     paths = "## Transcripts of this thread (for Grep)\n" + "\n".join(
         f"- {s['agent']} {s['session_id']}: {s.get('transcript_path')}" for s in t["sessions"])
     return intro, state, f"## Index\n{index}\n", tail, paths + "\n"
@@ -441,8 +464,21 @@ def cont(cwd, thread=None, session_id=None, transcript=None, fmt="prompt", max_c
     tid = thread or (store.find_session(session_id) if session_id else None) or store.current_thread(cwd)
     if not tid:
         raise SystemExit("no super-compact thread for this project (run checkpoint or handoff first)")
+    try:
+        with store.lock(tid, timeout=store.config()["lock_timeout"]):
+            return resume_locked(cwd, tid, session_id, transcript, fmt, max_chars, link, agent)
+    except store.LockTimeout:
+        raise SystemExit("Thread is being updated. Retry resume once the save finishes.")
+
+
+def resume_locked(cwd, tid, session_id, transcript, fmt, max_chars, link, agent):
+    consume = None
     if link and agent == codex.AGENT:
         link_session(cwd, session_id, transcript, tid, agent=agent)
+        pending = store.path(tid, "handoff.pending")
+        hp = store.read_json(pending)
+        if hp and session_id != hp.get("session_id"):
+            consume = pending
     elif link:
         pending = store.path(tid, "handoff.pending")
         hp = store.read_json(pending)
@@ -451,7 +487,7 @@ def cont(cwd, thread=None, session_id=None, transcript=None, fmt="prompt", max_c
             sid, path = session_args(cwd, session_id, transcript, exclude=[hp.get("session_id")])
             if sid and sid != hp.get("session_id") and store.find_session(sid) in (None, tid):
                 store.update(tid, lambda t: store.add_session(t, claude_code.AGENT, sid, path))
-                os.remove(pending)
+                consume = pending
         store.set_current(cwd, tid)
     intro, state, index, tail, paths = package(tid)
     full = "\n".join([intro, state, index, tail, paths])
@@ -459,7 +495,10 @@ def cont(cwd, thread=None, session_id=None, transcript=None, fmt="prompt", max_c
     if fmt == "file" or (max_chars and len(full) > max_chars):
         p = store.path(tid, "continue.md")
         store.write_atomic(p, full)
-        out = "\n".join([intro, state, f"## Read this first\nThe rest of the package (index, last turns, transcript paths) is in `{p}`. Read that file before doing anything else.\n"])
+        lead = state.partition("\n## Historical snapshot")[0]
+        out = "\n".join([intro, lead, f"## Read this first\nThe rest of the package (index, last turns, transcript paths) is in `{p}`. Read that file before doing anything else.\n"])
+    if consume:
+        os.remove(consume)
     return out
 
 
@@ -473,7 +512,17 @@ def session_start(payload):
     cfg = store.config()
     cwd = payload.get("cwd") or os.getcwd()
     tid = store.current_thread(cwd)
-    hp = store.read_json(store.path(tid, "handoff.pending")) if tid else None
+    if not tid or not os.path.exists(store.path(tid, "handoff.pending")):
+        return ""
+    try:
+        with store.lock(tid, timeout=cfg["lock_timeout"]):
+            return inject_locked(payload, cfg, cwd, tid)
+    except store.LockTimeout:
+        return "Thread is being updated. Run resume once the save finishes."
+
+
+def inject_locked(payload, cfg, cwd, tid):
+    hp = store.read_json(store.path(tid, "handoff.pending"))
     if not hp:
         return ""
     try:
@@ -486,9 +535,9 @@ def session_start(payload):
     if not sid or store.find_session(sid) not in (None, tid):
         return ""
     store.update(tid, lambda t: store.add_session(t, claude_code.AGENT, sid, path))
-    os.remove(store.path(tid, "handoff.pending"))
     store.set_current(cwd, tid)
-    pack = cont(cwd, thread=tid, max_chars=cfg["inject_chars"], link=False)
+    pack = resume_locked(cwd, tid, sid, path, "prompt", cfg["inject_chars"], False, claude_code.AGENT)
+    os.remove(store.path(tid, "handoff.pending"))
     if len(pack) > cfg["inject_chars"]:  # even intro + state is too big: keep only the pointer
         p = store.path(tid, "continue.md")
         pack = (pack[:cfg["inject_chars"] - 400] + f"\n…[truncated]\n\n## Read this first\nThe full package is in `{p}`. Read it before doing anything else.\n")
@@ -560,12 +609,35 @@ def show(cwd, node_id, thread=None):
     return read_text(p)
 
 
-def threads(cwd, *, project_only=False):
+def preview(text, limit):
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def picker_row(t):
+    tid = t["id"]
+    ts = turns(tid)
+    goals = [n for n in graph.apply_deltas(events(tid)) if n["type"] == "goal" and n["status"] != "superseded"]
+    goal = next((n for n in reversed(goals) if n["status"] == "open"), goals[-1] if goals else None)
+    requests = [x for i, x in enumerate(ts) if x["kind"] == "user" and not is_handoff_request(ts, i)]
+    title = requests[0]["text"] if requests else "Untitled thread"
+    if goal:
+        title = goal["title"]
+    request = requests[-1]["text"] if requests else "(no recorded request)"
+    activity = next((x["ts"] for x in reversed(ts) if x.get("ts")), t["created"])
+    return activity, f"{preview(title, 80)}  ·  {activity}\n   {preview(request, 160)}\n   {tid}"
+
+
+def threads(cwd, *, project_only=False, picker=False):
     cur = store.current_thread(cwd)
     out = []
     for tid in store.all_threads():
         t = store.load(tid)
         if project_only and tid != cur and store.norm_cwd(t["cwd"]) != store.norm_cwd(cwd):
+            continue
+        if picker:
+            activity, row = picker_row(t)
+            out.append((tid == cur, activity, tid, row))
             continue
         mark = "*" if tid == cur else " "
         row = f"{mark} {tid}  {len(t['sessions'])} session(s)  T{t['next_turn'] - 1:04d}  {t['cwd']}"
@@ -573,6 +645,9 @@ def threads(cwd, *, project_only=False):
             out.insert(0, row)
         else:
             out.append(row)
+    if picker:
+        out = [f"{i}. {'[active] ' if active else ''}{row}"
+               for i, (active, _, _, row) in enumerate(sorted(out, reverse=True), 1)]
     return "\n".join(out) or "no threads"
 
 
@@ -600,5 +675,6 @@ link = link_session
 def rebuild(tid):
     if not os.path.exists(store.thread_file(tid)):
         raise SystemExit(f"thread {tid} not found")
-    nodes = render(tid)
-    return f"thread {tid}: {len(nodes)} nodes rendered from {len(events(tid))} deltas"
+    with store.lock(tid, timeout=store.config()["lock_timeout"]):
+        nodes = render(tid)
+        return f"thread {tid}: {len(nodes)} nodes rendered from {len(events(tid))} deltas"

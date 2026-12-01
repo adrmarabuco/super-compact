@@ -58,7 +58,7 @@ $super-compact-compact   # save and prepare the resume package
 $super-compact-resume    # choose a thread and load its package
 ```
 
-**Across agents**: compact in one agent, then resume in the other. `resume` lists the project's threads, with the active one selected, and asks you to confirm before it continues.
+**Across agents**: compact in one agent, then resume in the other. `resume` lists the project's threads, by title, last activity and latest user request. Reply with the displayed number to confirm. The active thread comes first. After a save, resume uses the latest recorded turns and graph changes. An older compaction summary appears as historical context.
 
 **CLI**
 
